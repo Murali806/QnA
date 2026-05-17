@@ -29,6 +29,151 @@ ortho_proj_mat(u, P) → float[3][3]  projects out the component along u
 
 ## 2. Understanding the Problem from Scratch
 
+### Big-Picture Flow
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              3D VECTOR OPS PIPELINE (gravity removal)        │
+└──────────────────────────────────────────────────────────────┘
+
+  raw accel a               low-pass filtered g_raw
+  ┌─────┐                   ┌─────┐
+  │ ax  │ ─── lowpass ───▶  │ gx  │ ─── normalize ───▶ g_unit
+  │ ay  │                   │ gy  │                    (|g_unit|=1)
+  │ az  │                   │ gz  │
+  └─────┘                   └─────┘                       │
+     │                                                    ▼
+     │                                            ┌────────────┐
+     │                                            │ I - g g^T  │
+     │                                            │ projection │
+     │                                            │ matrix P   │
+     │                                            └────────────┘
+     │                                                    │
+     │                       ┌──────────────┐             │
+     └─────────── multiply ─▶│ a_linear =   │◀────────────┘
+                             │   P * a      │
+                             │ (gravity     │
+                             │  removed)    │
+                             └──────────────┘
+                                    │
+                                    ▼
+                        activity classifier  (step / gesture)
+
+Geometric decomposition of vector v:
+       v = v_parallel  +  v_perpendicular
+           (along u)      (in plane perp to u)
+
+       v ●─────────▶
+         │\\
+         │ \\         <- v_perpendicular = P*v
+         │  \\
+       v_par
+       (along u)
+         │
+         u (unit normal to plane)
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Dot product measures alignment (scalar);            │
+│ cross product measures the area + normal (vector);  │
+│ outer product u*u^T builds a rank-1 matrix that     │
+│ projects ONTO the line spanned by u.                │
+└─────────────────────────────────────────────────────┘
+
+### Geometric Diagram: Dot Product as Projection Length
+
+```
+                  b
+                  ▲
+                 ╱│
+                ╱ │
+               ╱  │
+              ╱   │       cos(theta) = (a . b) / (|a||b|)
+             ╱θ   │
+            ╱─────┴───── ▶ a   |a|=1 case:
+           0                    a . b = |b| * cos(theta)
+                                = signed length of b's
+                                  shadow on the a-axis
+```
+
+### Geometric Diagram: Cross Product (Right-Hand Rule)
+
+```
+        a x b (thumb)
+            ▲
+            │
+            │       Right hand:
+            │         index finger -> a
+            │         middle finger -> b
+            │         thumb        -> a x b
+            │
+            │  ┌─── b
+            │ ╱
+            │╱
+            ●─────▶ a
+           (origin)
+
+Magnitude: |a x b| = |a| * |b| * sin(theta)
+                   = area of parallelogram spanned by a, b
+
+Anti-commutative:   b x a = -(a x b)   (thumb flips direction)
+
+If a is parallel to b: theta=0, sin(0)=0, so a x b = 0 vector.
+```
+
+### Geometric Diagram: Normalize (Unit Vector)
+
+```
+                 v = (3, 0, 4)        |v| = 5
+                  ▲
+                 ╱│
+                ╱ │
+              v╱  │
+              ╱   │  ─── divide by |v| ──▶
+             ╱    │
+            ╱_____│
+           0
+                            normalize(v) = (0.6, 0, 0.8)
+                            ▲
+                           ╱│
+                          ╱ │  unit length
+                         ╱  │
+                        ╱   │
+                       ╱____│
+                      0     ●  (on unit sphere)
+```
+
+### Geometric Diagram: Projection Matrix P = I - u*u^T
+
+```
+                u (unit)
+                ▲
+                │
+                │             ●  v
+                │            ╱│
+                │           ╱ │
+                │          ╱  │ <-- (v . u) * u : v_parallel
+                │         ╱   │      removed by P
+                │        ╱    │
+                │       ╱     │
+              ──┼──────●──────┴───── plane perp to u
+                │     ╱            ◀── P*v lies here
+                │    ╱
+                │   ╱   <-- v_perp = P*v
+                │  ╱
+                │ ╱
+                │╱
+                ●
+
+P = I - u u^T   means:
+  Take v, subtract its u-component, keep the rest.
+  Result lies in the plane orthogonal to u.
+
+Idempotent: P*P = P  (projecting twice = projecting once)
+Symmetric:  P^T = P  (orthogonal projection)
+```
+
 ### Dot Product
 
 The dot product of two vectors is a **scalar** measuring how aligned they are:
@@ -222,6 +367,133 @@ Verify the z-component of gravity is removed:
 
 ```
 return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+```
+
+### dot
+
+```
+return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+```
+
+### Step-by-Step Trace Table: Building P = I - u*u^T
+
+```
+u = (0, 0, 1)  (gravity along z)
+
+i  j   delta_ij   u[i]*u[j]   P[i][j] = delta - u[i]*u[j]
+─  ─   ────────   ─────────   ──────────────────────────
+0  0      1          0*0=0           1 - 0 = 1
+0  1      0          0*0=0           0 - 0 = 0
+0  2      0          0*1=0           0 - 0 = 0
+1  0      0          0*0=0           0 - 0 = 0
+1  1      1          0*0=0           1 - 0 = 1
+1  2      0          0*1=0           0 - 0 = 0
+2  0      0          1*0=0           0 - 0 = 0
+2  1      0          1*0=0           0 - 0 = 0
+2  2      1          1*1=1           1 - 1 = 0   ◀ z component nulled
+
+Result P = | 1  0  0 |
+           | 0  1  0 |
+           | 0  0  0 |
+```
+
+### Mini-Example: Tilted Gravity Vector
+
+```
+Device tilted 45 deg about x-axis: u = (0, 1/sqrt(2), 1/sqrt(2))
+                                     = (0, 0.707, 0.707)
+
+|u|^2 = 0 + 0.5 + 0.5 = 1.0  ✓ (unit)
+
+u u^T = | 0    0     0    |
+        | 0    0.5   0.5  |
+        | 0    0.5   0.5  |
+
+P = I - u u^T = | 1    0     0    |
+                | 0    0.5  -0.5  |
+                | 0   -0.5   0.5  |
+
+Apply to a = (1, 1, 1):
+  P*a[0] = 1*1 + 0*1 + 0*1 = 1
+  P*a[1] = 0*1 + 0.5*1 + (-0.5)*1 = 0
+  P*a[2] = 0*1 + (-0.5)*1 + 0.5*1 = 0
+  Result: (1, 0, 0)  -- the y=z diagonal component is removed.
+
+Verify orthogonal to u:
+  u . (1,0,0) = 0 + 0.707*0 + 0.707*0 = 0  ✓
+```
+
+### Edge Case 1: Zero Vector Normalization
+
+```
+v = (0, 0, 0)
+|v| = sqrt(0+0+0) = 0
+normalize(v) = v / 0  --> DIVISION BY ZERO!
+
+In float math: 0/0 = NaN, x/0 = +/-Inf  --> propagates poison
+through the whole pipeline.
+
+Robust handling (production code):
+  if (mag < EPSILON):
+      return (0, 0, 0)        // sentinel: zero stays zero
+      OR signal error code
+
+Numerical safety: never use a raw |v| < 1e-7 vector as a gravity
+direction; the AR algorithm holds the previous valid g_unit until
+a fresh non-zero estimate is available.
+```
+
+### Edge Case 2: Parallel Vectors Cross Product
+
+```
+a = (1, 2, 3)
+b = (2, 4, 6)        (b = 2*a, perfectly parallel)
+
+a x b = (a[1]*b[2] - a[2]*b[1],
+         a[2]*b[0] - a[0]*b[2],
+         a[0]*b[1] - a[1]*b[0])
+      = (2*6 - 3*4, 3*2 - 1*6, 1*4 - 2*2)
+      = (12-12, 6-6, 4-4)
+      = (0, 0, 0)            ◀ ZERO VECTOR
+
+Geometric meaning: parallelogram has zero area when sides are parallel.
+This is how Gram-Schmidt detects degeneracy: if (row1 - proj on row0) ~ 0,
+rows are linearly dependent and the matrix is singular.
+
+Anti-parallel case:
+  a = (1, 0, 0), b = (-2, 0, 0)
+  a x b = (0, 0, 0)  also zero
+  sin(180 deg) = 0
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Cross product of parallel vectors is the zero       │
+│ vector — same algebraic result whether the angle is │
+│ 0 or 180 degrees, because sin(0) = sin(180) = 0.    │
+│ Use dot product (sign-aware) to disambiguate.       │
+└─────────────────────────────────────────────────────┘
+
+### Comparison Table: Three Forms of Each Operation
+
+```
+┌────────────────┬───────────────────┬───────────────────┬───────────────────┐
+│ OPERATION      │ GEOMETRIC         │ ALGEBRAIC         │ MATRIX FORM       │
+├────────────────┼───────────────────┼───────────────────┼───────────────────┤
+│ dot(a,b)       │ |a||b|cos(theta)  │ sum a[i]*b[i]     │ a^T * b (1x1)     │
+│                │ scalar projection │ 3 muls + 2 adds   │ row . column      │
+├────────────────┼───────────────────┼───────────────────┼───────────────────┤
+│ cross(a,b)     │ vec perp to both, │ formula with      │ [a]_x * b where   │
+│                │ |a||b|sin(theta)  │ y*z - z*y, etc    │ [a]_x is skew-sym │
+│                │ right-hand rule   │ 6 muls + 3 subs   │ matrix from a     │
+├────────────────┼───────────────────┼───────────────────┼───────────────────┤
+│ projection of  │ shadow length     │ ((a.b)/(b.b))*b   │ (b b^T / b^T b)*a │
+│ a onto b       │ along b           │ scalar * vector   │ rank-1 projector  │
+├────────────────┼───────────────────┼───────────────────┼───────────────────┤
+│ ortho proj     │ removes component │ a - (a.u)*u       │ (I - u u^T) * a   │
+│ (perp to u)    │ along u           │ for unit u        │ P is rank-2,      │
+│                │                   │                   │ symmetric, idem.  │
+└────────────────┴───────────────────┴───────────────────┴───────────────────┘
 ```
 
 ### cross

@@ -33,6 +33,52 @@ Q8 builds a Huffman tree bottom-up from symbol frequencies (Huffman's greedy alg
 
 ## 2. Understanding the Problem
 
+### 2.0 Big-Picture Flow
+
+```
+              CANONICAL HUFFMAN DECODE-TABLE BUILD PIPELINE
+              ----------------------------------------------
+
+   ┌────────────────────────────┐
+   │ Input: lengths[sym]        │   bit-length per symbol (0=unused)
+   │   one int per symbol       │
+   └─────────────┬──────────────┘
+                 ▼
+   ┌────────────────────────────┐
+   │ 1. count[L] histogram      │   count[L] = #symbols with length L
+   └─────────────┬──────────────┘
+                 ▼
+   ┌────────────────────────────┐
+   │ 2. first_code[L]           │   first_code[1]=0
+   │    propagate left-shift    │   first_code[L+1]=(first_code[L]+
+   │                            │                    count[L]) << 1
+   └─────────────┬──────────────┘
+                 ▼
+   ┌────────────────────────────┐
+   │ 3. sorted_symbols[]        │   sort by (length, symbol_index)
+   │    counting sort by L      │   skip symbols with len==0
+   └─────────────┬──────────────┘
+                 ▼
+   ┌────────────────────────────┐
+   │ 4. flat decode table       │   table[ROOT_BITS] indexed by
+   │    each entry: (sym, bits) │   first ROOT_BITS bits of stream
+   └─────────────┬──────────────┘
+                 ▼
+   ┌────────────────────────────┐
+   │ Decode: O(1) per symbol    │
+   │   idx = bits & mask        │
+   │   (sym, len) = table[idx]  │
+   │   consume `len` bits       │
+   └────────────────────────────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Canonical codes are uniquely determined by the code │
+│ LENGTHS alone — the decoder never receives the      │
+│ tree, just the histogram of lengths per symbol.     │
+└─────────────────────────────────────────────────────┘
+
 ### What is a Canonical Huffman Code?
 
 A standard Huffman tree assigns codes somewhat arbitrarily (any left/right assignment is valid). A **canonical** code adds two extra rules:
@@ -164,6 +210,66 @@ Reading:
 No code is a prefix of another. ✓
 ```
 
+### Pipeline state-evolution (count[] → first_code[] → sorted → flat table)
+
+```
+   Input: lengths = [3, 3, 3, 3, 2, 2]
+                     A  B  C  D  E  F     (6 symbols)
+
+   STAGE 1 — count[L]:
+       L:    1  2  3  4 ... 15
+       cnt:  0  2  4  0 ...  0
+                ▲  ▲
+                │  │
+                │  └── A,B,C,D
+                └───── E,F
+
+   STAGE 2 — first_code[L] (propagate-and-shift):
+       nxt = 0
+       L=1: first[1]=0, nxt=(0+0)<<1=0
+       L=2: first[2]=0, nxt=(0+2)<<1=4    ←(2 codes used at L=2,
+                                            shift makes room at L=3)
+       L=3: first[3]=4, nxt=(4+4)<<1=16
+
+       first_code[]:  L=1:0   L=2:0   L=3:4
+
+   STAGE 3 — sorted_symbols (length, then symbol_index):
+                 ┌───┬───┬───┬───┬───┬───┐
+       sorted =  │ E │ F │ A │ B │ C │ D │
+                 └───┴───┴───┴───┴───┴───┘
+       lengths:    2   2   3   3   3   3
+
+   STAGE 4 — assign codes (advance first_code[L] each step):
+       E ← first[2]=0  → code 00     first[2]=1
+       F ← first[2]=1  → code 01     first[2]=2
+       A ← first[3]=4  → code 100    first[3]=5
+       B ← first[3]=5  → code 101    first[3]=6
+       C ← first[3]=6  → code 110    first[3]=7
+       D ← first[3]=7  → code 111    first[3]=8
+
+   STAGE 5 — fill flat decode table (ROOT_BITS=3, size=8):
+       For each (sym, code, L), fill 2^(ROOT_BITS-L) entries by
+       varying the trailing (ROOT_BITS-L) bits.
+
+       index    binary   filled-by  (sym, bits)
+        0        000     E (len 2)  → (E, 2)   ◀ "00"·0
+        1        001     E          → (E, 2)   ◀ "00"·1
+        2        010     F          → (F, 2)   ◀ "01"·0
+        3        011     F          → (F, 2)   ◀ "01"·1
+        4        100     A          → (A, 3)
+        5        101     B          → (B, 3)
+        6        110     C          → (C, 3)
+        7        111     D          → (D, 3)
+
+   Visualization of the "fill stride" for E (L=2 in a 3-bit table):
+                trailing bit varies (2^(3-2)=2 entries):
+                ┌─────────────┐
+       index :  0  1  2  3  4  5  6  7
+       value:  E  E  F  F  A  B  C  D
+                └──┘                    ← E covers indices [0,1]
+                       └──┘             ← F covers indices [2,3]
+```
+
 ### Decode Table (Flat Array)
 
 For fast decoding, we build a flat array indexed by the first `root_bits` bits of the bitstream. With `root_bits = 3`:
@@ -239,6 +345,201 @@ Sub-table (for prefix 10, size 2^(5-2) = 8 entries):
 ```
 
 This two-level structure is exactly what `inflate_table()` in zlib builds. The main table handles the common case (short codes hit most of the time), and sub-tables handle long codes with a second lookup.
+
+### Bitstream decode timeline (flat-table indexing)
+
+```
+   ROOT_BITS = 3, mask = 0b111 = 7.
+   Bit buffer "hold" loaded from stream (LSB-first per DEFLATE).
+
+   stream (chronological): "00 111 00 100 ..."
+   hold (treated as integer; rightmost = next bit):
+
+   step 0:
+      hold bits: ... ? ? ? 0 0 1 1 1 0 0
+                          └─────┴ next 8 bits at front
+      idx = hold & 7 = (last 3 bits) = 001 = 1
+      table[1] = (E, 2)    ▶  emit E
+      consume 2 bits  →  hold >>= 2 ; bits_in_hold -= 2
+
+   step 1:
+      hold bits: ... ? ? ? ? ? 1 1 1 0 0
+      idx = hold & 7 = 111 = 7
+      table[7] = (D, 3)    ▶  emit D
+      consume 3 bits
+
+   step 2:
+      hold bits: ... ? ? ? ? ? ? ? 0 0 1
+      idx = 0b001 = 1
+      table[1] = (E, 2)    ▶  emit E
+      consume 2 bits
+
+   step 3:
+      hold bits: ... ? ? ? ? ? ? ? 1 0 0
+      idx = 0b100 = 4
+      table[4] = (A, 3)    ▶  emit A
+      consume 3 bits
+
+      Decoded sequence: E  D  E  A   ✓
+
+   Loop body in inflate_fast (essence):
+        while (have ≥ ROOT_BITS) {
+            entry = lcode[hold & lmask];  // single load
+            hold >>= entry.bits;
+            have -= entry.bits;
+            emit(entry.sym);
+        }
+
+   ROOT_BITS chosen so the common case is one load + one shift —
+   roughly 2-3 cycles per symbol, no branches in the inner loop.
+```
+
+### Step-by-step trace table: building the table from lengths=[3,3,3,3,2,2]
+
+```
+  ┌──────┬───────┬─────────────────┬─────────────────────────────┐
+  │ step │ stage │ updated         │ value                       │
+  ├──────┼───────┼─────────────────┼─────────────────────────────┤
+  │ 1    │ count │ count[2]        │ 2                           │
+  │ 2    │ count │ count[3]        │ 4                           │
+  │ 3    │ first │ first[1]=0,nxt=0│                             │
+  │ 4    │ first │ first[2]=0,nxt=4│                             │
+  │ 5    │ first │ first[3]=4,nxt=16                             │
+  │ 6    │ assign│ E (len2)        │ code=0 (00), first[2]→1     │
+  │ 7    │ assign│ F (len2)        │ code=1 (01), first[2]→2     │
+  │ 8    │ assign│ A (len3)        │ code=4 (100),first[3]→5     │
+  │ 9    │ assign│ B (len3)        │ code=5 (101),first[3]→6     │
+  │ 10   │ assign│ C (len3)        │ code=6 (110),first[3]→7     │
+  │ 11   │ assign│ D (len3)        │ code=7 (111),first[3]→8     │
+  │ 12   │ fill  │ table[0..1]=E   │ stride 2^(3-2)=2 entries    │
+  │ 13   │ fill  │ table[2..3]=F   │                             │
+  │ 14   │ fill  │ table[4]=A      │ exact-length code           │
+  │ 15   │ fill  │ table[5]=B      │                             │
+  │ 16   │ fill  │ table[6]=C      │                             │
+  │ 17   │ fill  │ table[7]=D      │ ▶ table fully populated     │
+  └──────┴───────┴─────────────────┴─────────────────────────────┘
+```
+
+### Mini-Example: 3 symbols (X, Y, Z) with lengths [1, 2, 2]
+
+```
+   Input: lengths = [1, 2, 2]   symbols X, Y, Z
+
+   count: count[1]=1, count[2]=2
+
+   first_code:
+       L=1: first[1]=0, nxt=(0+1)<<1=2
+       L=2: first[2]=2, nxt=(2+2)<<1=8
+
+   Assign:
+       X (L=1): code=0  → "0"
+       Y (L=2): code=2  → "10"
+       Z (L=2): code=3  → "11"
+
+   Code tree:
+                root
+               /    \
+              X      *
+                    / \
+                   Y   Z
+
+   Flat table with ROOT_BITS=2 (size=4):
+
+       idx  binary   sym  bits
+       [0]  00       X     1     ← prefix "0"·last bit anything
+       [1]  01       X     1
+       [2]  10       Y     2
+       [3]  11       Z     2
+
+   Decode "01011":
+       idx 01 → (X,1) consume 1   stream: 1011
+       idx 10 → (Y,2) consume 2   stream: 11
+       idx 11 → (Z,2) consume 2   stream: ε
+       result: X Y Z   ✓
+```
+
+### Edge Case: code length 0 (unused symbols)
+
+```
+   When lengths[sym] == 0, the symbol is NOT in the alphabet for
+   this block.  The build must NOT assign it a code.
+
+   Input: lengths = [0, 0, 2, 2, 0, 1]
+                     A  B  C  D  E  F
+                   (only C, D, F are emitted)
+
+   count: count[1]=1, count[2]=2
+
+   Important: skip lengths[i]==0 in BOTH:
+     1) the histogram loop:    if (L > 0) count[L]++;
+     2) the assignment loop:   if (lengths[i] != L) continue;
+
+   first_code:
+       L=1: first[1]=0, nxt=(0+1)<<1=2
+       L=2: first[2]=2, nxt=(2+2)<<1=8
+
+   Assign (sorted by L then symbol index):
+       F (L=1, idx 5): code=0 → "0"
+       C (L=2, idx 2): code=2 → "10"
+       D (L=2, idx 3): code=3 → "11"
+
+   Decode table (ROOT_BITS=2):
+       [00] → (F, 1)        (A, B, E never appear in output)
+       [01] → (F, 1)
+       [10] → (C, 2)
+       [11] → (D, 2)
+
+   Pitfall: a degenerate alphabet with all zero lengths (no symbols
+            ever emitted) is a valid input only if the block is empty.
+            The Kraft inequality must hold:
+                sum( 2^(-L_i) ) ≤ 1   over symbols with L_i > 0.
+            For an empty alphabet that sum is 0 — production code
+            treats this as a special "literal-only" block.
+
+   Pitfall: a single-symbol alphabet (one symbol with length 1)
+            wastes a bit; some libraries assign length 0 to mean
+            "the only symbol" — but standard DEFLATE never does.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The "stride" 2^(ROOT_BITS - L) replicates a short   │
+│ code into all completions of the trailing bits — so │
+│ one peek of ROOT_BITS bits decodes any code at once.│
+└─────────────────────────────────────────────────────┘
+
+### Comparison/Tradeoff Table — Huffman decoding strategies
+
+```
+  ┌────────────────────┬─────────┬──────────┬─────────┬────────────────┐
+  │ Decoder            │ time/sym│ memory   │ build   │ Notes          │
+  ├────────────────────┼─────────┼──────────┼─────────┼────────────────┤
+  │ Binary tree walk   │  O(L)   │ O(N)     │ O(N)    │ 1 bit at a     │
+  │  (one bit/step)    │ ~15 ops │ pointers │         │ time; simple   │
+  │ Flat root table    │  O(1)   │ 2^root   │ O(N+    │ This Q.        │
+  │  (no sub-tables)   │ ~3 ops  │ entries  │  2^root)│ Best for short │
+  │                    │         │          │         │ alphabets      │
+  │ Two-level (zlib)   │  O(1)   │ root +   │ O(N)    │ inflate_table  │
+  │  root + sub-tables │ ~4 ops  │ sub      │         │ in inftrees.c  │
+  │                    │ avg     │          │         │                │
+  │ Canonical full     │  O(1)   │ 2^maxL   │ O(2^max │ Wastes RAM if  │
+  │  (single big table)│ ~3 ops  │ entries  │  +N)    │ maxL > 12      │
+  │ Arithmetic decode  │  ~10 ops│ O(N)     │ O(N log │ Higher density │
+  │                    │ + div   │ probs    │ N)      │ but slower     │
+  │ ANS/range          │  ~5 ops │ O(N)     │ O(N)    │ zstd default   │
+  └────────────────────┴─────────┴──────────┴─────────┴────────────────┘
+
+  zlib uses two-level (root_bits=9, sub-tables 1-6 bits).  Decoding
+  short codes is one load; decoding long codes is one load + one
+  more load — branch mispredict-friendly in practice.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ first_code[L+1] = (first_code[L] + count[L]) << 1   │
+│ is the "left-shift makes room" rule that guarantees │
+│ all codes form a valid prefix code — no overlap.    │
+└─────────────────────────────────────────────────────┘
 
 ---
 

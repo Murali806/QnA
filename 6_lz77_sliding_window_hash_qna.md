@@ -98,6 +98,64 @@ At 100MB/s input, that's 800 billion ops/second needed. Far too slow.
 
 ---
 
+### Big-Picture Flow — LZ77 Encoder at One Position
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│                        LZ77 ENCODER MAIN LOOP                          │
+└────────────────────────────────────────────────────────────────────────┘
+
+   ┌──────────────────────────┐
+   │  Input byte stream s[]   │
+   │  cur = current position  │
+   └─────────────┬────────────┘
+                 │
+                 ▼
+   ┌──────────────────────────┐      ┌──────────────────────────┐
+   │  UPDATE_HASH (rolling)   │─────▶│  ins_h = hash(s[cur..+2])│
+   │   1 multiply + 1 XOR     │      └─────────────┬────────────┘
+   └──────────────────────────┘                    │
+                                                   ▼
+   ┌──────────────────────────┐      ┌──────────────────────────┐
+   │  prev[cur & WMASK] =     │◀─────│  cur_match = head[ins_h] │
+   │     head[ins_h]          │      │  (first chain candidate) │
+   │  head[ins_h] = cur       │      └─────────────┬────────────┘
+   │   (INSERT_STRING)        │                    │
+   └──────────────────────────┘                    ▼
+                                     ┌──────────────────────────┐
+                                     │  longest_match():        │
+                                     │  walk chain ≤ max_chain  │
+                                     │  fast-reject by best_len │
+                                     │  return (best_len, dist) │
+                                     └─────────────┬────────────┘
+                                                   │
+                                       best_len ≥ 3│  best_len < 3
+                                ┌──────────────────┴──────────────────┐
+                                ▼                                     ▼
+                  ┌──────────────────────────┐         ┌──────────────────────────┐
+                  │ Emit (dist, len) token   │         │ Emit literal s[cur]      │
+                  │ cur += len               │         │ cur += 1                 │
+                  └─────────────┬────────────┘         └─────────────┬────────────┘
+                                │                                    │
+                                └────────────────┬───────────────────┘
+                                                 ▼
+                                       ┌─────────────────┐
+                                       │ Huffman encode  │
+                                       │ token stream    │
+                                       └─────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The hash chain turns "find longest repeated 3-byte  │
+│ substring" from O(W) into O(C) by visiting only     │
+│ positions that already share a 3-byte prefix.       │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
 ### B) Hash Chain Data Structures
 
 The key insight: if s[p..p+2] == s[cur..cur+2], then the 3-byte hash of both
@@ -313,6 +371,78 @@ Step 4: Follow chain: prev[0] = NIL → stop
 
 Result: best_length=3, best_distance=3 (or 6, same length)
   → emit back-reference (distance=3, length=3)
+```
+
+### State-Evolution: Sliding Window + Hash Chain Across 5 Byte Positions
+
+Trace `s = "abcabcabc"` byte-by-byte. Snapshot of hash chains after each
+INSERT_STRING. (Showing only `H_abc`, `H_bca`, `H_cab` — the only live hashes.)
+
+```
+                pos 0       pos 1       pos 2       pos 3       pos 4
+─────────────────────────────────────────────────────────────────────────
+trigram        "abc"       "bca"       "cab"       "abc"       "bca"
+hash           H_abc       H_bca       H_cab       H_abc       H_bca
+
+head[H_abc]:    0           0           0           3           3
+head[H_bca]:   NIL          1           1           1           4
+head[H_cab]:   NIL         NIL          2           2           2
+
+prev[0]:       NIL         NIL         NIL         NIL         NIL
+prev[1]:        ─          NIL         NIL         NIL         NIL
+prev[2]:        ─           ─          NIL         NIL         NIL
+prev[3]:        ─           ─           ─           0           0
+prev[4]:        ─           ─           ─           ─           1
+
+Chain for H_abc:  ─ ─→ {0} ─→ {0} ─→ {0} ─→ {3→0} ─→ {3→0}
+                                              ▲          ▲
+                                       NEW LINK!   chain depth = 2
+```
+
+Sliding window view (window slides forward, oldest bytes drop off):
+
+```
+After pos 4 inserted:
+  window: [a][b][c][a][b][c][a][b][c]    full window content
+          ─0──1──2──3──4──5──6──7──8─    position
+                            ▲
+                       cur (next to compress)
+
+Hash chain queries at cur=4 want positions p where s[p..p+2] = s[4..6]="bca":
+  head[H_bca] = 4 (just inserted pos 4 itself? No — INSERT_STRING runs
+  for cur AFTER lookup, see deflate.c flow). Actual chain candidates: {1}.
+```
+
+### Sequence/Timeline: Encoder Pipeline (read → hash → match → emit)
+
+```
+TIME ──▶
+        ┌──────┐  ┌──────┐  ┌──────┐  ┌──────┐  ┌──────┐
+T0:     │ READ │  │      │  │      │  │      │  │      │  byte 'a' fetched
+        └──────┘  └──────┘  └──────┘  └──────┘  └──────┘
+        ┌──────┐  ┌──────┐
+T1:     │ READ │  │ HASH │            byte 'b' fetched, hash rolling
+        └──────┘  └──────┘
+        ┌──────┐  ┌──────┐  ┌──────┐
+T2:     │ READ │  │ HASH │  │INSERT│  byte 'c'; hash 'abc'; insert pos 0
+        └──────┘  └──────┘  └──────┘
+        ┌──────┐  ┌──────┐  ┌──────┐  ┌──────┐
+T3:     │ READ │  │ HASH │  │INSERT│  │MATCH │  byte 'a' (pos 3); query head[H_abc]=0
+        └──────┘  └──────┘  └──────┘  └──────┘
+        ┌──────┐  ┌──────┐  ┌──────┐  ┌──────┐  ┌──────┐
+T4:     │ READ │  │ HASH │  │INSERT│  │MATCH │  │EMIT  │  emit (dist=3, len=6) token
+        └──────┘  └──────┘  └──────┘  └──────┘  └──────┘
+        ▲                                       ▲
+        Front-of-pipe: bytes streaming in       Tail: tokens streaming out
+
+Stage timing (zlib level 6, typical x86):
+  READ        ~1 cycle (cache hit)
+  HASH        ~3 cycles (shift+XOR+AND)
+  INSERT      ~5 cycles (2 memory writes + chain link)
+  MATCH       ~30-300 cycles (chain depth × per-byte compare)
+  EMIT        ~10 cycles (Huffman lookup + bit pack)
+
+Critical path: MATCH dominates → max_chain knob controls speed/ratio.
 ```
 
 ### Chain Walk Diagram
@@ -877,6 +1007,60 @@ zlib hash analysis:
   Average chain depth: O(W / HASH_SIZE) = 32768/32768 = 1 → excellent!
 ```
 
+### Step-by-Step Trace Table — Compressing "abcabcabc" (cur 0..8)
+
+| cur | byte | h (after UPDATE_HASH) | head[h] before | chain walked | best_len | best_dist | emit                |
+|-----|------|------------------------|----------------|--------------|----------|-----------|---------------------|
+|  0  |  a   | priming                | —              | —            | —        | —         | literal 'a'         |
+|  1  |  b   | priming                | —              | —            | —        | —         | literal 'b'         |
+|  2  |  c   | H_abc=2083             | NIL            | (none)       | 0        | 0         | literal 'c'         |
+|  3  |  a   | H_bca                  | NIL            | (none)       | 0        | 0         | literal 'a'         |
+|  4  |  b   | H_cab                  | NIL            | (none)       | 0        | 0         | literal 'b'         |
+|  5  |  c   | H_abc=2083             | 0              | {0}          | 6        | 3         | (dist=3, len=6) ▶▶▶ |
+|  9  |  —   | (cur skipped to 9 after 6-byte match) | — | —            | —        | —         | done                |
+
+After emitting the (3,6) back-reference at cur=5, the encoder advances by 6,
+landing at cur=9 (end of input). Total output: 5 literals + 1 back-reference.
+
+### Mini-Example — `s = "thethethat"` (10 bytes)
+
+```
+s:        t  h  e  t  h  e  t  h  a  t
+position: 0  1  2  3  4  5  6  7  8  9
+
+Trigrams + hashes:
+  pos 0: "the"   → H_the
+  pos 1: "het"   → H_het
+  pos 2: "eth"   → H_eth
+  pos 3: "the"   → H_the   ← chain link to pos 0
+  pos 4: "het"   → H_het   ← chain link to pos 1
+  pos 5: "eth"   → H_eth   ← chain link to pos 2
+  pos 6: "tha"   → H_tha
+  pos 7: "hat"   → H_hat
+
+Compression walk:
+  cur=0,1,2: literals 't','h','e'
+  cur=3: query head[H_the]=0 (after pos 0 inserted)
+         compare s[3..]="thethat" vs s[0..]="thethethat"
+         t=t ✓ h=h ✓ e=e ✓ t=t ✓ h=h ✓ e=e ✓ a≠t ✗
+         → match length 6 at distance 3
+         → emit (dist=3, len=6); cur += 6 → cur=9
+  cur=9: 1 byte left (< MIN_MATCH) → literal 't'
+
+Output: ['t','h','e', (3,6), 't']
+        3 literals + 1 back-ref + 1 literal vs 10 raw bytes.
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Overlapping matches (distance < length) are the     │
+│ secret to compressing repetitive runs: LZ77 can     │
+│ reference bytes IT IS CURRENTLY WRITING, turning    │
+│ "aaaaaaa" into one (1,6) token.                     │
+└─────────────────────────────────────────────────────┘
+```
+
 ---
 
 ## 7. Complexity Analysis
@@ -947,6 +1131,62 @@ Level | max_chain | good_length | nice_length | Speed    | Ratio
 ---
 
 ## 8. Follow-up / Optimization
+
+### Comparison: LZ77 vs LZ78 vs RLE vs LZ4 vs Zstd
+
+| Property              | RLE              | LZ77 (zlib)         | LZ78 / LZW       | LZ4              | Zstd              |
+|-----------------------|------------------|---------------------|------------------|------------------|-------------------|
+| Match unit            | run of equal bytes | (dist, len) pair  | dictionary index | (dist, len) pair | (dist, len) + entropy stage |
+| Match search          | trivial scan     | hash chain (max_chain) | dictionary trie | single hash slot | hash chain + repcodes |
+| Decoder state         | none             | sliding window     | dictionary       | sliding window   | window + FSE/Huff tables |
+| Compression ratio     | poor (only runs) | very good          | good             | moderate         | best (modern SOTA) |
+| Encode speed          | fastest          | moderate (default) | slow             | very fast        | fast              |
+| Decode speed          | very fast        | fast               | fast             | extremely fast   | very fast         |
+| Memory (encoder)      | O(1)             | ~192 KB            | dictionary-size  | ~16 KB           | ~MB-scale         |
+| Worst-case behavior   | expands runs     | bounded by max_chain | dict overflow  | O(1) per byte    | bounded           |
+| Production niche      | bitmap fax       | DEFLATE / gzip / PNG | GIF / .Z       | network / RAM    | filesystem / dist |
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ LZ4 = "1 hash slot, take what you find"             │
+│ zlib = "hash chain, search up to max_chain"         │
+│ Zstd = "zlib + repcode reuse + entropy compression" │
+│ Same back-reference idea, different time budgets.   │
+└─────────────────────────────────────────────────────┘
+```
+
+### Edge Case: Match That Crosses the Window Slide Boundary
+
+```
+What happens when a match's distance is RIGHT AT the window edge (W=32768)?
+
+  Suppose strstart = 50000, and a chain candidate exists at position 17000.
+  distance = 50000 - 17000 = 33000  ← exceeds W=32768!
+
+  longest_match() guards this with the `limit` variable:
+    limit = max(NIL, strstart - WSIZE + MAX_MATCH)
+          = max(0, 50000 - 32768 + 258)
+          = 17490
+
+  When the chain walk reaches cur_match = 17000:
+    cur_match (17000) ≤ limit (17490)  → break out of loop
+    → candidate rejected even though hash matches.
+
+  Why this matters:
+    The decoder maintains only the last W bytes. Referencing further back
+    would require data the decoder has discarded → corruption.
+
+  Subtle bug pattern (asked in interviews):
+    A naive implementation that walks `prev[cur_match]` until prev=NIL
+    might find an in-bounds chain candidate AFTER an out-of-bounds one.
+    The correct behavior is to STOP at the first out-of-bounds candidate
+    (chain entries are monotonically decreasing in position).
+
+  zlib's actual behavior: when sliding the window, it walks head[] and prev[]
+  and decrements all positions by W. Entries that go negative are clamped to
+  NIL. After slide, the chain self-cleans during normal walk.
+```
 
 ### Q: Why is the hash 3 bytes (MIN_MATCH=3)?
 

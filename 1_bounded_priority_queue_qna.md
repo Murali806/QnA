@@ -94,6 +94,75 @@ Re-sorting after each insert uses **insertion sort** because:
 2. Arrays are tiny (k ≤ a few hundred in firmware).
 3. Insertion sort is **in-place** and **cache-friendly**.
 
+### Big-Picture Flow
+
+```
+                push(val, pri)
+                      │
+                      ▼
+        ┌─────────────────────────┐
+        │  count < maxSize ?      │
+        └─────────────┬───────────┘
+              ✓ yes   │   ✗ no
+        ┌─────────────┘   └──────────────────┐
+        ▼                                    ▼
+┌──────────────┐                  ┌────────────────────────┐
+│  APPEND      │                  │  pri > priority[k-1] ? │
+│  data[k]=val │                  │  (beats current min?)  │
+│  pri[k]=pri  │                  └────────────┬───────────┘
+│  count++     │                       ✓ yes   │   ✗ no
+└──────┬───────┘                  ┌────────────┘   └────────┐
+       │                          ▼                         ▼
+       │              ┌──────────────────┐         ┌────────────┐
+       │              │  REPLACE last    │         │  DISCARD   │
+       │              │  data[k-1]=val   │         │  return    │
+       │              │  pri[k-1]=pri    │         └────────────┘
+       │              └────────┬─────────┘
+       │                       │
+       └───────────┬───────────┘
+                   ▼
+       ┌───────────────────────────┐
+       │  INSERTION SORT           │
+       │  bubble new element left  │
+       │  while pri[i] > pri[i-1]  │
+       └───────────┬───────────────┘
+                   ▼
+            ┌──────────────┐
+            │  sorted desc │
+            │  pri[0]=max  │
+            └──────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Since exactly ONE element is out-of-order after any │
+│ append/replace, a single insertion-sort bubble pass │
+│ from the tail is sufficient — never need full sort. │
+└─────────────────────────────────────────────────────┘
+```
+
+### State-Evolution Snapshots (the 6-push sequence)
+
+```
+S0 init           S1 push(10,5)     S2 push(20,8)     S3 push(30,3)
+count=0           count=1           count=2           count=3 (FULL)
+[ _][ _][ _]      [10][ _][ _]      [20][10][ _]      [20][10][30]
+[ _][ _][ _]      [ 5][ _][ _]      [ 8][ 5][ _]      [ 8][ 5][ 3]
+                       ▲                  ▲                       ▲
+                    appended         bubbled left               appended
+                                                                (no swap)
+
+   ─append→            ─append+sort→       ─append→           ─replace+sort→
+
+S4 push(40,6)     S5 push(50,2)     S6 push(60,9)
+6>3 ✓ replace     2>5 ✗ DISCARD     9>5 ✓ replace
+[20][40][10]      [20][40][10]      [60][20][40]
+[ 8][ 6][ 5]      [ 8][ 6][ 5]      [ 9][ 8][ 6]
+      ▲           (unchanged)        ▲
+   bubbled                        bubbled all the way to head
+```
+
 ---
 
 ## 3. Visual Walkthrough
@@ -555,6 +624,33 @@ push(val=D, pri=6): full, 6>5? YES, replace last
 Final: data=[D,A] pri=[6,5]
 ```
 
+### Mini-Example — maxSize=2, simple numbers
+
+```
+Operations: push(A,1) push(B,3) push(C,2) push(D,4)
+
+╔═════════════╦═════════════════════════════╦═══════════════╗
+║ Step        ║ data / priority             ║ action        ║
+╠═════════════╬═════════════════════════════╬═══════════════╣
+║ push(A, 1)  ║ [A]    / [1]                ║ append        ║
+║ push(B, 3)  ║ [B,A]  / [3,1]              ║ append+sort   ║
+║ push(C, 2)  ║ [B,C]  / [3,2]              ║ replace last  ║
+║             ║         (2>1 → replace, no  ║               ║
+║             ║          swap because 2<3)  ║               ║
+║ push(D, 4)  ║ [D,B]  / [4,3]              ║ replace+sort  ║
+║             ║         (4>2 → replace,     ║               ║
+║             ║          4>3 → swap to top) ║               ║
+╚═════════════╩═════════════════════════════╩═══════════════╝
+
+Step-by-step iteration table for the insertion sort inside push(D,4):
+┌──────┬──────────┬──────────┬─────────────────┬────────┐
+│ iter │ i        │ pri[i]   │ pri[i-1]        │ action │
+├──────┼──────────┼──────────┼─────────────────┼────────┤
+│  1   │ 1 (last) │ 4        │ 3               │ SWAP   │
+│  2   │ 0 (head) │ —        │ —               │ STOP   │
+└──────┴──────────┴──────────┴─────────────────┴────────┘
+```
+
 ### Example C — descending input (degenerate)
 
 ```
@@ -598,6 +694,39 @@ This is the BEST CASE for this algorithm.
 
 For firmware with `maxSize ≤ 20` and infrequent inserts the O(k²) total cost
 is entirely acceptable and avoids heap-management overhead.
+
+### Edge Case — Empty / Boundary Behaviour
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ EDGE CASE: maxSize=1 (degenerate top-1, "running max")       │
+│                                                              │
+│   push(A,5)    count=0<1 → append:  data=[A]   pri=[5]      │
+│   push(B,3)    full, 3>5? NO  → DISCARD                      │
+│   push(C,7)    full, 7>5? YES → replace: data=[C] pri=[7]    │
+│   peek_top()   → C  ✓   (algorithm reduces to "track max")   │
+│                                                              │
+│ EDGE CASE: pop() on empty queue                              │
+│   count==0 → return -1 sentinel (no underflow, no crash)     │
+│                                                              │
+│ EDGE CASE: pri tied with current minimum                     │
+│   pri == priority[count-1] → strict `>` so DISCARDED.        │
+│   This is intentional: avoids churn on equal-priority floods.│
+│                                                              │
+│ EDGE CASE: all-equal priorities (push 5×(_, 7) into k=3)     │
+│   First 3 appended; remaining 2 discarded (7>7 is false).   │
+│   Stability: insertion order preserved among ties.           │
+└──────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ "Bounded top-k" reframes a UNBOUNDED priority queue │
+│ into a fixed-memory streaming filter: only the      │
+│ current minimum-of-top-k matters as the gate.       │
+└─────────────────────────────────────────────────────┘
+```
 
 ---
 
@@ -672,6 +801,40 @@ For the firmware use-case (k ≤ 20, n ≤ 100 sensor samples per second) the
 sorted array wins on simplicity and cache performance. For a recommender
 system selecting top-1000 results from 1 million candidates, the min-heap
 reduces O(n·k) = O(10^9) to O(n·log k) = O(20·10^6).
+
+### Three-Way Approach Comparison (Tradeoff Table)
+
+```
+╔═════════════════════════╦═══════════════╦═══════════════╦══════════════════╗
+║                         ║ Sorted Array  ║ Min-Heap      ║ Sorted Linked    ║
+║                         ║ (this Q)      ║ (binary)      ║ List             ║
+╠═════════════════════════╬═══════════════╬═══════════════╬══════════════════╣
+║ push (good element)     ║ O(k)          ║ O(log k)      ║ O(k)  (find pos) ║
+║ push (discard)          ║ O(1)          ║ O(1)          ║ O(1) (head check)║
+║ peek max                ║ O(1)          ║ O(k)*         ║ O(1)             ║
+║ peek min (threshold)    ║ O(1)          ║ O(1) [root]   ║ O(1)             ║
+║ pop max                 ║ O(k) shift    ║ O(k log k)*   ║ O(1)             ║
+║ memory layout           ║ contiguous    ║ contiguous    ║ scattered        ║
+║ cache locality          ║ excellent     ║ good          ║ poor             ║
+║ pointer overhead        ║ none          ║ none          ║ 2 ptrs/node      ║
+║ in-place / no malloc    ║ ✓             ║ ✓             ║ needs node pool  ║
+║ code lines              ║ ~30           ║ ~60           ║ ~50              ║
+║ best for                ║ small k       ║ large k       ║ rare today       ║
+╚═════════════════════════╩═══════════════╩═══════════════╩══════════════════╝
+
+* min-heap stores TOP-k with min at root; finding/popping the max requires
+  scanning all k elements (the max is at some leaf, not root).
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Pick the data structure based on which extremum you │
+│ query: peek-MIN heap for "is new element good       │
+│ enough?" gating; sorted-DESC array for "give me the │
+│ current top" reads.                                 │
+└─────────────────────────────────────────────────────┘
+```
 
 ---
 

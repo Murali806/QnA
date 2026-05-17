@@ -42,6 +42,36 @@ NEXT_POWER_OF_2(x)   // smallest power of 2 that is >= x
 
 ## 2. Understanding the Problem
 
+### 2.0 Big-Picture Flow
+
+```
+                ALIGNMENT PIPELINE (one decision per call)
+                ------------------------------------------
+
+  ┌──────────────┐       ┌─────────────────────┐
+  │ Input value  │──────▶│  Is N a power of 2? │  ── no ──▶ ✗ (assert)
+  │   x , N      │       └──────────┬──────────┘
+  └──────────────┘                  │ yes
+                                    ▼
+              ┌─────────────────────────────────────────┐
+              │  mask = N - 1   (low log2(N) bits set)  │
+              └─────────────────────┬───────────────────┘
+                                    │
+        ┌────────────────┬──────────┴───────┬──────────────────┐
+        ▼                ▼                  ▼                  ▼
+   ┌─────────┐   ┌────────────────┐ ┌──────────────────┐ ┌──────────────┐
+   │IS_ALIGN │   │ ALIGN_DOWN     │ │ ALIGN_UP         │ │ NEXT_POW2    │
+   │ x&mask  │   │ x & ~mask      │ │ (x + mask)       │ │ smear-then-  │
+   │  == 0?  │   │ (clear lows)   │ │  & ~mask         │ │  +1 trick    │
+   └─────────┘   └────────────────┘ └──────────────────┘ └──────────────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ For any power-of-2 N, alignment is just bit-masking │
+│ on the low log2(N) bits — no division or modulo.    │
+└─────────────────────────────────────────────────────┘
+
 ### What is alignment?
 
 An address `x` is aligned to N bytes (N a power of 2) if and only if `x % N == 0`, meaning x is a multiple of N. Since N is a power of 2, this is equivalent to saying the lowest `log2(N)` bits of x are all zero.
@@ -98,6 +128,70 @@ x & ~7          = 0001 0000   = 16 <- rounded DOWN
 The mask ~(N-1) acts as a "clear low bits" mask:
   AND with ~7 zero-forces bits [2:0], leaving bits [31:3] intact.
   The result is always a multiple of 8.
+```
+
+### 3.1.1 State-evolution: address bits being masked
+
+```
+     Bit position:  31..............................8 7 6 5 4 3 2 1 0
+                    ┌──────────────────────────────────────────────────┐
+   x = 0x12345_6CD: │ 0001 0010 0011 0100 0101 0110 1100 1101         │
+                    └──────────────────────────────────────────────────┘
+   N = 16,  N-1=15: ┌──────────────────────────────────────────────────┐
+   mask = N-1     : │ 0000 0000 0000 0000 0000 0000 0000 1111         │
+   ~mask          : │ 1111 1111 1111 1111 1111 1111 1111 0000         │
+                    └──────────────────────────────────────────────────┘
+
+   ALIGN_DOWN(x, 16) = x & ~mask:
+                    ┌──────────────────────────────────────────────────┐
+                    │ 0001 0010 0011 0100 0101 0110 1100 1101  (x)    │
+                    │ 1111 1111 1111 1111 1111 1111 1111 0000  (~mask)│
+                    │ ───────────────────────────────────────         │
+                    │ 0001 0010 0011 0100 0101 0110 1100 0000  ✓      │
+                    └──────────────────────────────────────────────────┘
+                                                              ▲
+                                                              └─ low 4 bits
+                                                                 forced to 0
+
+   ALIGN_UP(x, 16) = (x + 15) & ~mask:
+                    x + 15 may carry into bit 4, snapping forward by 16.
+                    Low 4 bits then masked → next multiple of 16.
+```
+
+### 3.1.2 ALIGN_UP rounding diagram (number line, N=8)
+
+```
+        Multiples of 8:
+        ─●──────●──────●──────●──────●──────●──────●─────────▶
+         0      8      16     24     32     40     48
+
+        Inputs and where they snap:
+
+           x=1  ┐
+           x=5  ├───────▶ ALIGN_UP → 8        (forward jump)
+           x=7  ┘
+                ▲
+                │
+            x=8        ───────▶ stays at 8    (already aligned)
+                       ▲
+                       │
+           x=9   ┐
+           x=13  ├───────▶ ALIGN_UP → 16
+           x=15  ┘
+                       ▲
+                       │
+            x=16       ───────▶ stays at 16
+
+   Visualizing the (x + N-1) trick:
+        x=13  │      ┌──── add 7 ───┐
+        13 ──┼─────────────────────▶ 20
+              │                      │
+              │                      └─ mask off low 3 bits → 16
+              │
+        x=16  │      ┌── add 7 ─┐
+        16 ──┼──────────────────▶ 23
+              │                  │
+              │                  └─ mask off low 3 bits → 16  (no shift)
 ```
 
 ### 3.2 ALIGN_UP: add (N-1) before masking
@@ -466,6 +560,105 @@ x=32 (already power of 2):
   +1     : 0010 0000 = 32 ✓  (stays at 32, not bumped to 64)
 ```
 
+### Step-by-step trace table: NEXT_POWER_OF_2(x=33)
+
+```
+  ┌──────┬───────────────┬──────────────────┬──────────────┐
+  │ step │ operation     │ value (binary)   │ value (hex)  │
+  ├──────┼───────────────┼──────────────────┼──────────────┤
+  │  0   │ x             │ 0010 0001        │ 0x21         │
+  │  1   │ x--           │ 0010 0000        │ 0x20         │
+  │  2   │ |= x>>1       │ 0011 0000        │ 0x30         │
+  │  3   │ |= x>>2       │ 0011 1100        │ 0x3C         │
+  │  4   │ |= x>>4       │ 0011 1111        │ 0x3F         │
+  │  5   │ |= x>>8       │ 0011 1111        │ 0x3F         │
+  │  6   │ |= x>>16      │ 0011 1111        │ 0x3F         │
+  │  7   │ x + 1         │ 0100 0000        │ 0x40 = 64    │ ✓
+  └──────┴───────────────┴──────────────────┴──────────────┘
+                                              ▶ smallest pow2 ≥ 33
+
+  Notice how the "smear" propagates the highest set bit downward
+  geometrically: after k steps, 2^k bits have been filled.
+```
+
+### Mini-Example: aligning a DMA buffer pointer
+
+```
+  Goal: round buffer base 0x40103057 up to a 64-byte (cache-line)
+        boundary, then verify alignment.
+
+  N = 64, mask = 63 = 0x3F, ~mask = 0xFFFFFFC0
+
+  ALIGN_UP(0x40103057, 64):
+      x + 63   = 0x40103096
+      & ~mask  = 0x40103080      ← multiple of 64
+
+  IS_ALIGNED(0x40103080, 64):
+      x & 0x3F = 0x00            → ✓ aligned
+
+  Number-line check (every 64 bytes):
+      ... 0x40103040  0x40103080  0x401030C0 ...
+              ▲          ▲             ▲
+              │       0x40103057 →   (snapped here)
+              already-passed
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ ALIGN_UP works because adding (N-1) is just enough  │
+│ to push *any* misaligned value past the next        │
+│ boundary, where the mask snaps it cleanly back.     │
+└─────────────────────────────────────────────────────┘
+
+### Edge Case: x = UINT32_MAX (overflow)
+
+```
+  x = 0xFFFFFFFF, N = 8
+
+  ALIGN_UP(x, 8) = (x + 7) & ~7
+                 = (0xFFFFFFFF + 7) & 0xFFFFFFF8
+                 = 0x00000006 & 0xFFFFFFF8     ← x+7 wrapped!
+                 = 0x00000000                  ← WRONG (silent overflow)
+
+  Number-line view:
+      ... 0xFFFFFFF0  0xFFFFFFF8  ────────▶  (wraps to 0)
+                       ▲
+                       │
+                  0xFFFFFFFF  → cannot round UP, no aligned value exists
+
+  Defensive form (overflow-safe):
+      uint32_t align_up_safe(uint32_t x, uint32_t N) {
+          if (x > UINT32_MAX - (N - 1)) return 0;   /* signal overflow */
+          return (x + N - 1) & ~(N - 1);
+      }
+
+  Or equivalently using "add the deficit":
+      uint32_t align_up_nooverflow(uint32_t x, uint32_t N) {
+          return x + ((-x) & (N - 1));     /* may still overflow at extremes */
+      }
+
+  NEXT_POWER_OF_2(0x80000001):
+      after smear: 0xFFFFFFFF
+      + 1        : 0x00000000   ← also overflows; document or assert.
+```
+
+### Mini-Example: ALIGN_DOWN traces for N=4 across a small range
+
+```
+  ┌─────┬─────┬──────────────┬─────────────┐
+  │  x  │ hex │ x & ~3 (bin) │ ALIGN_DOWN  │
+  ├─────┼─────┼──────────────┼─────────────┤
+  │  0  │  0  │ 0000         │      0      │
+  │  1  │  1  │ 0000         │      0      │
+  │  2  │  2  │ 0000         │      0      │
+  │  3  │  3  │ 0000         │      0      │
+  │  4  │  4  │ 0100         │      4      │  ▶ boundary
+  │  5  │  5  │ 0100         │      4      │
+  │  7  │  7  │ 0100         │      4      │
+  │  8  │  8  │ 1000         │      8      │  ▶ boundary
+  └─────┴─────┴──────────────┴─────────────┘
+```
+
 ---
 
 ## 7. Complexity Analysis
@@ -492,6 +685,34 @@ static inline uint32_t next_power_of_2_fast(uint32_t x)
 ```
 
 This compiles to a single `BSR` (x86) or `CLZ` (ARM) instruction — even faster than the OR-shift version.
+
+### Comparison/Tradeoff Table — alignment styles
+
+```
+  ┌───────────────────────┬──────────┬──────────┬─────────────┬────────────┐
+  │ Approach              │  cycles  │ N flex.  │ overflow    │ readability│
+  ├───────────────────────┼──────────┼──────────┼─────────────┼────────────┤
+  │ (x + N-1) & ~(N-1)    │   ~2     │ pow2 only│ wraps at top│ idiomatic  │
+  │ ((x+N-1)/N)*N         │  ~25     │ ANY N    │ wraps at top│ obvious    │
+  │ x + (-x & (N-1))      │   ~3     │ pow2 only│ wraps at top│ tricky     │
+  │ roundup() macro (ker) │   ~2     │ ANY N    │ wraps at top│ readable   │
+  │ 1u<<(32-clz(x-1))     │   ~3     │ POW2 out │ x>2^31 ovfl │ obscure    │
+  └───────────────────────┴──────────┴──────────┴─────────────┴────────────┘
+
+  Linux kernel macros for reference:
+    #define ALIGN(x, a)        __ALIGN_KERNEL((x), (a))
+    #define IS_ALIGNED(x, a)   (((x) & ((typeof(x))(a) - 1)) == 0)
+    #define roundup(x, y)      ((((x) + ((y) - 1)) / (y)) * (y))   ← ANY y
+
+  Use the bitwise form when N is a compile-time power-of-2; use
+  roundup() when N varies at runtime and may not be pow-of-2.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ ALIGN_UP and ALIGN_DOWN compile to 2-3 instructions │
+│ each; division-based roundup() takes 20-30x longer. │
+└─────────────────────────────────────────────────────┘
 
 ---
 

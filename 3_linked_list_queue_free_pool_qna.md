@@ -86,6 +86,57 @@ The active list is maintained as a strict FIFO:
 Only the head's `valid` flag matters for pop: if the oldest in-flight message
 isn't ready yet, we wait rather than skip it, preserving ordering.
 
+### Big-Picture Flow
+
+```
+   PRODUCER                                       CONSUMER
+   ────────                                       ────────
+
+   ┌────────────┐                                ┌────────────┐
+   │ alloc_msg()│ ──get buf─▶ fill data ─push──▶ │ pop_msg()  │
+   └─────┬──────┘                                └─────┬──────┘
+         │                                             │
+         ▼                                             ▼
+   ┌─────────────┐    ┌─────────────┐    ┌────────────────────┐
+   │ FREE LIST   │───▶│ ACTIVE LIST │───▶│ FREE LIST (recycle)│
+   │ (pre-allocd │    │ FIFO ordered│    │ prepend O(1)       │
+   │  pool)      │◀───│ valid flag  │◀───│                    │
+   └─────────────┘    └─────────────┘    └────────────────────┘
+         │                  │                       │
+        pop head         tail-append            head removed
+        (alloc)          (FIFO order)           (only if valid)
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Two lists + a per-node valid flag separate          │
+│ ALLOCATION ORDER (FIFO via active list) from        │
+│ FILL COMPLETION ORDER (concurrent producers); the   │
+│ flag turns out-of-order writes into in-order reads. │
+└─────────────────────────────────────────────────────┘
+```
+
+### Sequence Timeline — concurrent producer / consumer
+
+```
+TIME │  PRODUCER A           QUEUE STATE                CONSUMER C
+  │  │                       FREE     ACTIVE
+  ▼  │
+ t0  │  alloc()→buf0     N1→N2→N3   N0(v=0)              waiting
+ t1  │  alloc()→buf1     N2→N3      N0(v=0)→N1(v=0)      waiting
+ t2  │  fill buf1...     (no change)                     waiting
+ t3  │  push(buf1)       N2→N3      N0(v=0)→N1(v=1)      pop()→NULL (head v=0!)
+ t4  │  fill buf0...     (no change)                     waiting (block on FIFO)
+ t5  │  push(buf0)       N2→N3      N0(v=1)→N1(v=1)      pop()→buf0  ✓
+ t6  │  (idle)           N0→N2→N3   N1(v=1)              process buf0
+ t7  │  alloc()→buf2     N2→N3      N1(v=1)→N0(v=0)      pop()→buf1  ✓
+                                       └─ N0 reused      process buf1
+
+Note at t3: consumer correctly BLOCKS even though buf1 is ready —
+            FIFO guarantee preserved despite out-of-order producer fill.
+```
+
 ---
 
 ## 3. Visual Walkthrough
@@ -655,6 +706,44 @@ FIFO property: even though buf1 was pushed first, buf0 is delivered first
 because N0 was allocated first and sits at the head.
 ```
 
+### Mini-Example — depth=3, simple fill-and-drain cycle
+
+Tiny scenario showing every state in 4 steps:
+
+```
+Init (depth=3):   FREE: N0→N1→N2  ACTIVE: ∅      (free=3, active=0)
+
+Step 1 alloc():   FREE: N1→N2     ACTIVE: N0(v=0)  ← guard OK (free 3>1)
+Step 2 alloc():   FREE: N2        ACTIVE: N0→N1   ← guard limit (free=1)
+Step 3 alloc():   FREE: N2        ACTIVE: N0→N1   ← BLOCKED (free<=1) returns NULL
+Step 4 push(b0):  FREE: N2        ACTIVE: N0(v=1)→N1(v=0)
+Step 5 pop():     FREE: N0→N2     ACTIVE: N1(v=0)  ← returns buf0
+```
+
+State-evolution stacked snapshots (showing the guard):
+
+```
+t=0 init             t=1 alloc            t=2 alloc            t=3 alloc(blocked)
+─────────            ──────────           ──────────           ──────────────────
+FREE    [N0,N1,N2]   FREE    [N1,N2]      FREE    [N2]         FREE    [N2]
+ACTIVE  []           ACTIVE  [N0]         ACTIVE  [N0,N1]      ACTIVE  [N0,N1]
+free=3               free=2               free=1 ◀ THRESHOLD   ↑
+active=0             active=1             active=2             return NULL,
+                                                                no state change
+```
+
+Iteration trace table for `push_msg(buf)` (linear scan):
+
+```
+┌──────┬──────────────┬──────────────┬─────────────────────────┐
+│ iter │ curr         │ curr->msg    │ action                  │
+├──────┼──────────────┼──────────────┼─────────────────────────┤
+│  1   │ N0 (head)    │ buf0         │ no match, advance       │
+│  2   │ N1           │ buf1         │ MATCH → set valid=1     │
+│  -   │              │              │ return                  │
+└──────┴──────────────┴──────────────┴─────────────────────────┘
+```
+
 ### Example C — empty queue pop
 
 ```
@@ -767,6 +856,61 @@ AFTER (with active_tail pointer):
     active_tail->next = N50   (1 write)
     active_tail = N50         (1 write)
     Done — O(1)
+```
+
+### Edge Case — depth=1 (degenerate, guard always fires)
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ EDGE CASE: depth=1                                           │
+│   free_count starts at 1 → guard `free_count<=1` ALWAYS true │
+│   alloc() always returns NULL.                               │
+│   Implication: depth must be >= 2 for the queue to be usable.│
+│                                                              │
+│ EDGE CASE: pop() before any alloc                            │
+│   active_head==NULL → return NULL  (no underflow)            │
+│                                                              │
+│ EDGE CASE: push for buf not in active list                   │
+│   linear scan terminates with curr==NULL → silent no-op      │
+│   (production code logs this as an error condition)          │
+│                                                              │
+│ EDGE CASE: pop while only later messages valid (FIFO stall)  │
+│   active=[N0(v=0), N1(v=1), N2(v=1)]                         │
+│   pop() repeatedly returns NULL until N0 is filled.          │
+│   This is the *intended* back-pressure: latency over loss.   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Approach Comparison Table
+
+```
+╔═══════════════════════════╦═══════════════╦══════════════╦══════════════╗
+║                           ║ 2-list pool   ║ Ring buffer  ║ Lock-free    ║
+║                           ║ (this Q)      ║ (array)      ║ MPSC queue   ║
+╠═══════════════════════════╬═══════════════╬══════════════╬══════════════╣
+║ Allocation                ║ static pool   ║ static array ║ static pool  ║
+║ Zero-copy buffer handoff  ║ ✓             ║ ✗ (memcpy)   ║ ✓            ║
+║ Out-of-order fill OK      ║ ✓ (valid flag)║ ✗            ║ ✓            ║
+║ FIFO delivery preserved   ║ ✓             ║ ✓            ║ ✓            ║
+║ alloc()                   ║ O(1)          ║ O(1)         ║ O(1) CAS     ║
+║ pop()                     ║ O(1)          ║ O(1)         ║ O(1) CAS     ║
+║ push() find-by-msg        ║ O(n) scan*    ║ N/A          ║ N/A          ║
+║ ISR-safe                  ║ needs lock    ║ SPSC: yes    ║ ✓            ║
+║ Memory overhead/node      ║ ~16 B (ptrs)  ║ 0 (indices)  ║ ~16-24 B     ║
+║ Code complexity           ║ low           ║ low          ║ high         ║
+╚═══════════════════════════╩═══════════════╩══════════════╩══════════════╝
+
+* Production fix: index- or pointer-keyed alloc/push avoids the scan.
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The "guard one free node" rule is a static          │
+│ back-pressure signal: the producer learns at        │
+│ alloc time (NULL return) instead of after fill,     │
+│ avoiding wasted work and stale message buffers.     │
+└─────────────────────────────────────────────────────┘
 ```
 
 ---

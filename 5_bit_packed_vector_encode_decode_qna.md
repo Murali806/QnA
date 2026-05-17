@@ -116,6 +116,73 @@ i=64 → word[2], bit 0
 ...
 ```
 
+### Big-Picture Flow
+
+```
+   ┌──────────────────┐    ┌────────────────────────┐    ┌──────────────────┐
+   │  ENCODE          │    │  for each input bit i: │    │  packed words    │
+   │  bool[N]         │───▶│   w = i / 32           │───▶│  uint32_t[ceil   │
+   │  (one byte each) │    │   b = i % 32           │    │   (N/32)]        │
+   │                  │    │   out[w] |= bit << b   │    │  ~8x smaller     │
+   └──────────────────┘    └────────────────────────┘    └────────┬─────────┘
+                                                                  │
+                                                                  ▼ wire/store
+   ┌──────────────────┐    ┌────────────────────────┐    ┌──────────────────┐
+   │  DECODE          │    │  for each word, each   │    │  bool[N]         │
+   │  uint32_t[W]     │◀───│  bit: shift+mask OR    │◀───│  recovered       │
+   │  N target size   │    │  subtract powers-of-2  │    │  (idempotent     │
+   │                  │    │   (production)         │    │   roundtrip)     │
+   └──────────────────┘    └────────────────────────┘    └──────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The whole pattern is one mantra:                    │
+│   word = i / BITS,  bit = i % BITS                  │
+│ — bitboards, Bloom filters, fd_set, IPv6 masks,     │
+│ all use this same pair of lines.                    │
+└─────────────────────────────────────────────────────┘
+```
+
+### State-Evolution Snapshot — encoding [1,0,1,1,0,1,0,0]
+
+```
+out[0] starts:  0000 0000
+
+After i=0 (1):  0000 0001    after i=1 (0):  0000 0001  (no-op)
+                       ▲                            ▲
+                    bit 0 set                    no change
+
+After i=2 (1):  0000 0101    after i=3 (1):  0000 1101
+                     ▲                          ▲
+                  bit 2 set                  bit 3 set
+
+After i=4 (0):  0000 1101    after i=5 (1):  0010 1101
+                (no-op)                       ▲
+                                           bit 5 set
+
+After i=6 (0):  0010 1101    after i=7 (0):  0010 1101
+                                              = 0x2D  ✓
+```
+
+### Iteration Trace Table — encode [1,0,1,1,0,1,0,0]
+
+```
+┌──────┬─────┬───────────┬───────┬──────┬──────────────┬─────────────────┐
+│ iter │  i  │ input[i]  │ w=i/8 │ b=i%8│ contribution │ out[0] running  │
+├──────┼─────┼───────────┼───────┼──────┼──────────────┼─────────────────┤
+│  1   │  0  │    1      │   0   │  0   │ 0x01         │ 0x01 = 00000001 │
+│  2   │  1  │    0      │   0   │  1   │ 0x00 (skip)  │ 0x01 = 00000001 │
+│  3   │  2  │    1      │   0   │  2   │ 0x04         │ 0x05 = 00000101 │
+│  4   │  3  │    1      │   0   │  3   │ 0x08         │ 0x0D = 00001101 │
+│  5   │  4  │    0      │   0   │  4   │ 0x00 (skip)  │ 0x0D            │
+│  6   │  5  │    1      │   0   │  5   │ 0x20         │ 0x2D = 00101101 │
+│  7   │  6  │    0      │   0   │  6   │ 0x00 (skip)  │ 0x2D            │
+│  8   │  7  │    0      │   0   │  7   │ 0x00 (skip)  │ 0x2D ✓          │
+└──────┴─────┴───────────┴───────┴──────┴──────────────┴─────────────────┘
+```
+
 ---
 
 ## 3. Visual Walkthrough
@@ -610,6 +677,31 @@ if __name__ == "__main__":
 
 ## 6. Dry Run with Multiple Examples
 
+### Mini-Example — N=4, single nibble
+
+Smallest non-trivial case. Words are still uint32_t but only 4 bits used.
+
+```
+Input:  [1, 0, 1, 1]   (N=4, ceil(4/32)=1 word)
+
+Encoding:
+  i=0: out[0] |= 1<<0 = 0x01
+  i=1: skip
+  i=2: out[0] |= 1<<2 = 0x04   → out[0] = 0x05
+  i=3: out[0] |= 1<<3 = 0x08   → out[0] = 0x0D
+
+Packed: out[0] = 0x0000000D  (only bottom 4 bits used)
+
+Decoding (shift-mask), N=4 guard:
+  bit=0: (0xD>>0)&1 = 1  out[0]=1
+  bit=1: (0xD>>1)&1 = 0  out[1]=0
+  bit=2: (0xD>>2)&1 = 1  out[2]=1
+  bit=3: (0xD>>3)&1 = 1  out[3]=1
+  bit=4: idx=4 >= N=4 → BREAK   (would have read 0 anyway)
+
+Recovered: [1,0,1,1]  ✓ roundtrip identical
+```
+
 ### Example 1: Small N=8 (single word, word_size=8 for illustration)
 
 ```
@@ -856,6 +948,105 @@ This runs in O(number_of_set_bits) instead of O(N), perfect for sparse presence 
 In the production code, `encode_binary_vector` is called while holding sensor
 data locks. For concurrent updates (multiple threads setting AP bits), use
 `atomic_fetch_or(&output[word_idx], 1u << bit_pos, memory_order_relaxed)`.
+
+### Edge Case — N not multiple of 32, garbage in high bits
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ EDGE CASE: N=33 (one bit spills into word[1])                │
+│   ceil(33/32) = 2 words                                      │
+│   word[0] holds bits 0..31; word[1] holds only bit 0 (i=32). │
+│   Bits 1..31 of word[1] are UNUSED.                          │
+│                                                              │
+│   If decoder is called with stale word[1] = 0xFFFFFFFF       │
+│   (caller did not zero-init), the N-guard saves us:          │
+│     bit=0..31: idx=32+bit >= N=33 EXCEPT bit=0 (idx=32 OK)   │
+│     The guard `if(idx<N) write` filters out bits 33..63.     │
+│                                                              │
+│   Without guard → buffer overflow, classic embedded bug.     │
+│                                                              │
+│ EDGE CASE: N=0  (empty vector)                               │
+│   ceil(0/32)=0 words; encode loop runs 0 times; nothing      │
+│   written. Decode loop runs 0 times. No-op, but caller must  │
+│   not deref output[0].                                       │
+│                                                              │
+│ EDGE CASE: input[i] != 0 and != 1 (caller bug)               │
+│   `(uint32_t)input[i] << bit_pos` for input[i]=2 (=0b10)     │
+│   shifts a 2 into TWO bit positions, corrupting the encoding.│
+│   Production hardens with `(input[i] ? 1u : 0u) << bit_pos`. │
+│                                                              │
+│ EDGE CASE: All zeros                                         │
+│   Every word = 0; encode trivially leaves output zeroed.     │
+│   Decode iterates 32 bits per word, finds none set, returns  │
+│   all-zero array. Cost is still O(N) regardless of sparsity. │
+│   (`__builtin_ctz` variant would skip to O(1).)              │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### State-Evolution Snapshots — Production Subtraction Decoder
+
+Decoding word=0x2D (binary 00101101), exp counts down 7→0:
+
+```
+exp=7  exp=6  exp=5  exp=4  exp=3  exp=2  exp=1  exp=0
+power  power  power  power  power  power  power  power
+=128   =64    =32    =16    =8     =4     =2     =1
+                ▲             ▲      ▲             ▲
+                fits          fits   fits          fits
+
+val: 45  →  45  →  45  →  13  →  13  →   5  →   1  →   1  →  0
+                    -32            -8     -4              -1
+out:                bit5           bit3   bit2            bit0
+                    set            set    set             set
+                    ★              ★      ★               ★
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The subtraction decoder is just BINARY DIVISION-    │
+│ FREE EXPANSION: largest power-of-2 ≤ x marks a 1    │
+│ bit, subtract, repeat. Mathematically identical to  │
+│ (x>>i)&1 but historically cheaper than divide.      │
+└─────────────────────────────────────────────────────┘
+```
+
+### Encode/Decode Approach Comparison
+
+```
+╔══════════════════════════╦═══════════════╦══════════════╦═══════════════╗
+║                          ║ Loop          ║ Sparse       ║ SIMD/Hexagon  ║
+║                          ║ shift+OR      ║ set-list     ║ vpackeb       ║
+║                          ║ (this Q)      ║              ║               ║
+╠══════════════════════════╬═══════════════╬══════════════╬═══════════════╣
+║ Encode time              ║ O(N)          ║ O(popcount)  ║ O(N/W) vector ║
+║ Decode time (full)       ║ O(N)          ║ O(N) (still) ║ O(N/W) vector ║
+║ Decode time (sparse)     ║ O(N)          ║ O(popcount)  ║ same          ║
+║ Code complexity          ║ low (~10 LOC) ║ low          ║ HIGH (intrns) ║
+║ Branch-free              ║ ✓ shift-mask  ║ ✗            ║ ✓             ║
+║ Cache behavior           ║ sequential    ║ random       ║ sequential    ║
+║ Best for                 ║ general N     ║ very sparse  ║ throughput    ║
+║                          ║               ║ (≪ N bits)   ║ wide vectors  ║
+║ Hardware needed          ║ none          ║ ctz/clz nice ║ Hexagon HVX   ║
+╚══════════════════════════╩═══════════════╩══════════════╩═══════════════╝
+```
+
+### Decode Method Comparison (within this file)
+
+```
+╔══════════════════════════╦══════════════╦══════════════════╗
+║                          ║ Subtraction  ║ Shift-Mask       ║
+║                          ║ (production) ║ (modern)         ║
+╠══════════════════════════╬══════════════╬══════════════════╣
+║ Inner op                 ║ cmp + sub    ║ shift + and      ║
+║ Cycles per bit (typical) ║ 2-3 (branch) ║ 2 (branchless)   ║
+║ Bit traversal order      ║ MSB → LSB    ║ LSB → MSB        ║
+║ Vectorisable             ║ no (data dep)│ ✓ (bitsel SIMD)  ║
+║ Readability              ║ harder       ║ easier           ║
+║ When preferred           ║ legacy / no  ║ modern / SIMD    ║
+║                          ║ shift unit   ║ available        ║
+╚══════════════════════════╩══════════════╩══════════════════╝
+```
 
 ---
 

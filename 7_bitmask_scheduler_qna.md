@@ -170,6 +170,76 @@ Finding highest-urgency thread (lowest priority number):
 
 ---
 
+### Big-Picture Flow — Scheduler Decision On Wake/Create
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│              QURTK_schedule_new — full decision flow                   │
+└────────────────────────────────────────────────────────────────────────┘
+
+   ┌────────────────────────┐
+   │ Event: T_new becomes   │
+   │ ready (wake / create)  │
+   │ T_new->prio = P_new    │
+   └───────────┬────────────┘
+               │
+               ▼
+   ┌────────────────────────┐         ┌────────────────────────┐
+   │ Lookup currently       │────────▶│ T_me on hthread H      │
+   │ running thread T_me    │         │ T_me->prio = P_me      │
+   │ on this hthread        │         └───────────┬────────────┘
+   └────────────────────────┘                     │
+                                                  ▼
+                                  ┌─────────────────────────────────┐
+                                  │ Compare: P_new < P_me ?         │
+                                  └────┬─────────────────────┬──────┘
+                                  YES  │                  NO │
+                                       ▼                     ▼
+                       ┌────────────────────────┐  ┌────────────────────────┐
+                       │ ENQUEUE T_me on        │  │ ENQUEUE T_new on its   │
+                       │ ready_queue at P_me    │  │ ready_queue at P_new   │
+                       │ priomask_set(P_me)     │  │ priomask_set(P_new)    │
+                       └───────────┬────────────┘  └───────────┬────────────┘
+                                   ▼                           ▼
+                       ┌────────────────────────┐  ┌────────────────────────┐
+                       │ runloop[H] =           │  │ Need IPI?              │
+                       │   (P_new<<16) | H      │  │ Scan runloop[]:        │
+                       │ (atomic update)        │  │   if any P_me' > P_new │
+                       └───────────┬────────────┘  │   send IPI to that     │
+                                   ▼               │   hthread to reschedule│
+                       ┌────────────────────────┐  └───────────┬────────────┘
+                       │ thread_switch(T_me,    │              │
+                       │     T_new)             │              ▼
+                       │ → save regs, restore   │  ┌────────────────────────┐
+                       │   T_new context        │  │ T_me CONTINUES running │
+                       └───────────┬────────────┘  └────────────────────────┘
+                                   ▼
+                       ┌────────────────────────┐
+                       │ T_new now executing    │
+                       │ on hthread H           │
+                       └────────────────────────┘
+
+Find-worst path (used by IPI scan and preemption candidate selection):
+
+   runloop[0..N-1]                        ─────  CTZ on QURTK_priomask
+        │                                    │
+        ▼                                    ▼
+   QURTK_get_worst()  ─────► hthread index   highest-urgency hthread
+   (linear unsigned max)     of WORST thread  with open IMASK
+                             (preemption tgt)
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Packing (priority<<16)|tid lets a single unsigned   │
+│ integer COMPARE answer "which thread is the worst?" │
+│ in one instruction — no struct-field extraction.    │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
 ## 3. Visual Walkthrough
 
 ### Part 1: QURTK_get_worst() — Linear Scan
@@ -289,6 +359,109 @@ Summary:
 The scheduler needs both:
   CTZ: find the highest-urgency READY thread to run next
   CLZ: find the lowest-urgency RUNNING thread to preempt
+```
+
+### State-Evolution: 256-Bit Ready Bitmask Across 4 Thread Events
+
+We focus on `word[0]` (priorities 0..31) and watch CTZ across 4 events.
+
+```
+Legend: bit positions ─── 31  ...  16  15  ...   8   7   6   5   4   3   2   1   0
+                                                         │   │   │   │   │   │   │
+                                                       pri=7 ... pri=3 pri=2 pri=1 pri=0
+
+E0 (initial, priority 5 ready):
+  word[0] = 0000 0000 0000 0000 0000 0000 0010 0000  = 0x00000020
+                                              ▲
+                                          pri 5
+  CTZ = 5 → highest-urgency ready = priority 5
+
+E1 (event: priority 3 becomes ready — wake from timer):
+  word[0] = 0000 0000 0000 0000 0000 0000 0010 1000  = 0x00000028
+                                              ▲   ▲
+                                          pri 5  pri 3
+  CTZ = 3 → highest-urgency now priority 3 ◀─── change!
+
+E2 (event: priority 0 IRQ handler woken):
+  word[0] = 0000 0000 0000 0000 0000 0000 0010 1001  = 0x00000029
+                                              ▲   ▲ ▲
+                                          pri 5  pri 3 pri 0
+  CTZ = 0 → most urgent jumps to 0 ◀─── ISR thread runs!
+
+E3 (event: priority 0 ISR completes — clear bit 0):
+  word[0] = 0000 0000 0000 0000 0000 0000 0010 1000  = 0x00000028
+                                              ▲   ▲
+                                          pri 5  pri 3
+  CTZ = 3 → falls back to priority 3 (next pending)
+```
+
+Side-by-side snapshot of the bitmask + currently-running set:
+
+| Event | word[0]      | Ready prios | CTZ → next | Currently running | Action                       |
+|-------|--------------|-------------|------------|-------------------|------------------------------|
+| E0    | `0x00000020` | {5}         | 5          | idle              | dispatch pri 5               |
+| E1    | `0x00000028` | {3, 5}      | 3          | pri 5             | preempt 5 → run 3            |
+| E2    | `0x00000029` | {0, 3, 5}   | 0          | pri 3             | preempt 3 → run 0 (ISR)      |
+| E3    | `0x00000028` | {3, 5}      | 3          | pri 0 finishing   | resume 3                     |
+
+### Sequence/Timeline: Thread State Transitions on Tick Events
+
+```
+TIME ──▶
+                t0       t1        t2        t3        t4        t5
+                │        │         │         │         │         │
+hthread 0       ┌────────┐         ┌────────────────────┐
+T_audio (pri 5) │ RUN    │         │     RUN            │
+                └────────┘         └────────────────────┘
+                         ┌────────┐                    ┌────────────
+                         │ READY  │  preempted by 3     │ RUN (resumed)
+                         └────────┘                    └────────────
+                                   ┌──────────┐
+T_sensor (pri 3)                   │ RUN      │       ┌──┐
+                                   └──────────┘       │RD│
+                                              ┌──┐    └──┘
+                                              │RD│ readied again (e2)
+                                              └──┘
+                                                       ┌──┐
+T_isr (pri 0)                                          │RUN│
+                                                       └──┘
+
+Bitmask word[0] timeline:
+                0x00000000  0x00000020  0x00000028  0x00000029  0x00000028
+                idle        {5}         {3,5}       {0,3,5}     {3,5}
+                            ▲           ▲            ▲           ▲
+                        pri 5 wakes  pri 3 wakes  pri 0 IRQ   pri 0 done
+
+Scheduler call sequence:
+  t0: idle
+  t1: schedule_new(T_audio): no T_me → run T_audio
+  t2: schedule_new(T_sensor, T_audio): 3<5 → preempt audio, run sensor
+  t3: schedule_new(T_isr, T_sensor): 0<3 → preempt sensor, run ISR
+  t4: T_isr exits → schedule_highest(): CTZ(0x28)=3 → resume sensor
+  t5: T_sensor exits → schedule_highest(): CTZ(0x20)=5 → resume audio
+```
+
+### Step-by-Step Trace Table — Scheduler Operations Across Tick Events
+
+| Tick | Event              | priomask word[0] | CTZ result | runloop[H] (H=0)  | Decision                |
+|------|--------------------|------------------|-----------|--------------------|-------------------------|
+| t0   | system idle        | `0x00000000`     | 32 (none) | `0xFFFF0000` idle  | run idle thread         |
+| t1   | T_audio (pri 5) ready | `0x00000020`  | 5         | `0xFFFF0000`       | dispatch T_audio        |
+| t1+  | T_audio runs       | `0x00000000`     | (empty)   | `0x00050000`       | running                 |
+| t2   | T_sensor (pri 3) wakes | `0x00000008` | 3         | `0x00050000`       | 3 < 5 → preempt audio   |
+| t2+  | T_sensor runs      | `0x00000020`     | 5         | `0x00030000`       | T_audio in ready q      |
+| t3   | T_isr (pri 0) IRQ  | `0x00000021`     | 0         | `0x00030000`       | 0 < 3 → preempt sensor  |
+| t3+  | T_isr runs         | `0x00000028`     | 3         | `0x00000000`       | T_sensor + T_audio queued |
+| t4   | T_isr completes    | `0x00000028`     | 3         | (empty)            | dispatch T_sensor (CTZ=3) |
+| t5   | T_sensor exits     | `0x00000020`     | 5         | `0x00030000` ▶ idle| dispatch T_audio (CTZ=5) |
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The bitmask + CTZ replaces a 256-element scan with  │
+│ a single hardware instruction. Every wake/sleep is  │
+│ O(1), giving the RTOS its bounded worst-case time.  │
+└─────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -929,6 +1102,40 @@ So for word = 0x00008088 (priorities 3, 7, 15 ready):
   These two instructions give you both ends of the ready queue in O(1).
 ```
 
+### Mini-Example — Two-hthread System with Interleaved Wake
+
+```
+N=2 (only 2 hardware threads), trace 4 events:
+
+Initial:   runloop = [0xFFFF0000, 0xFFFF0001]   (both idle)
+                       hthread 0     hthread 1
+
+E1: T_A (pri 4) wakes, dispatched to hthread 0
+    runloop = [0x00040000, 0xFFFF0001]
+    get_worst() → max(0x00040000, 0xFFFF0001) = 0xFFFF0001 → tid=1 (idle)
+    QURTK_priomask = (1<<1)  ← hthread 1 holds "open IMASK" (it's the worst)
+
+E2: T_B (pri 2) wakes
+    Compare T_B.prio=2 vs runloop[1].prio=0xFFFF (idle)? 2 < 0xFFFF → yes
+    Dispatch T_B to hthread 1
+    runloop = [0x00040000, 0x00020001]
+    get_worst() → max(0x00040000, 0x00020001) = 0x00040000 → tid=0 (T_A)
+    QURTK_priomask = (1<<0)  ← hthread 0 (running T_A pri=4) is now the worst
+
+E3: T_C (pri 7) wakes — LESS urgent than both running threads
+    schedule_new sees runloop[0].prio=4, runloop[1].prio=2
+    7 < 4? NO. 7 < 2? NO. → no preemption, T_C goes to ready queue
+    priomask_set(7) on the ready bitmask: word[0] |= (1<<7)
+
+E4: T_A (pri 4) completes
+    schedule_highest(): CTZ(ready_word[0])=7 → dequeue T_C, run on hthread 0
+    runloop = [0x00070000, 0x00020001]
+    get_worst() now → 0x00070000 → tid=0 (T_C, the new worst)
+    QURTK_priomask still (1<<0) — no change.
+
+The packed word makes get_worst() a single max() over 2 ints.
+```
+
 ---
 
 ## 7. Complexity Analysis
@@ -986,6 +1193,62 @@ every scheduling decision takes a bounded number of cycles.
 ---
 
 ## 8. Follow-up / Optimization
+
+### Comparison: Bitmask Scheduler vs Alternatives
+
+| Property              | Round-Robin     | Linear-Scan PQ  | Heap-based PQ   | Bitmask + CTZ (this) | Multi-Level Feedback |
+|-----------------------|-----------------|------------------|------------------|------------------------|------------------------|
+| find_next_thread      | O(1) (rotate)   | O(N)             | O(log N)         | **O(1) hardware**      | O(L) levels           |
+| insert_ready          | O(1)            | O(1) append      | O(log N)         | O(1) bit set           | O(1)                  |
+| remove_ready          | O(1)            | O(N)             | O(log N)         | O(1) bit clear         | O(1)                  |
+| Strict priority       | NO              | YES              | YES              | YES                    | partial (aging)       |
+| Real-time bounded     | YES             | NO (N varies)    | NO (log N varies)| **YES, ~1 cycle**      | partial               |
+| Memory                | O(N) queue      | O(N)             | O(N)             | O(P/32) bits + queues  | O(L · N)              |
+| Starvation possible   | NO              | YES              | YES              | YES (no aging)         | NO (aging)            |
+| Cache footprint       | tiny            | small            | medium           | tiny (32B for 256-pri) | medium                |
+| Used in               | desktop OS slice| FreeRTOS basic   | Linux CFS (RB-tree) | QuRT, Zephyr       | classic UNIX nice     |
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Round-robin = fairness, no priority awareness.      │
+│ Heap PQ = O(log N), but variable cycle count.       │
+│ Bitmask + CTZ = constant cycles, hardware-friendly  │
+│   → the only choice for hard real-time DSP code.    │
+└─────────────────────────────────────────────────────┘
+```
+
+### Edge Case: Priority Inversion + the Idle Sentinel
+
+```
+Scenario: low-priority thread T_low (pri 7) holds a mutex.
+          high-priority thread T_high (pri 1) blocks waiting for it.
+          medium thread T_med (pri 3) wakes and preempts T_low.
+
+  Without priority inheritance:
+    Hardware runloop after preemption:
+      runloop[0] = 0x00030000   (T_med, pri 3 running)
+      runloop[1] = 0xFFFF0001   (idle — T_high blocked, not running)
+    T_high is invisible to get_worst() because it's not on any hthread.
+    T_high effectively has unbounded latency until T_med yields.
+
+  With priority inheritance (QURTK_prio_set boosts T_low to pri 1):
+    When T_high blocks: T_low.prio = min(T_low.prio, T_high.prio) = 1
+    Re-pack runloop entry for T_low's hthread:
+      runloop[?] = (1 << 16) | hthread_of_T_low = 0x00010000 | tid
+    Now schedule_new(T_med, T_low_at_pri_1): 3 < 1? NO → T_med queued.
+    T_low runs at pri 1 until releasing the mutex, then drops back.
+
+  Why the idle sentinel matters here:
+    During the boost window, sleeping hthreads still appear "worst"
+    (0xFFFF0001), so get_worst() correctly chooses an IDLE hthread to
+    receive any new lower-priority work — never disturbing T_low.
+
+  Bug pattern: forgetting to RESTORE priority after mutex release
+    leaves T_low permanently at pri 1, breaking the schedule. The
+    QURTK code stores `original_prio` per thread and restores it on
+    mutex unlock — easy to miss in a custom RTOS.
+```
 
 ### Q: What if N hardware threads is larger (e.g., 64)?
 

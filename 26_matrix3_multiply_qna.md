@@ -29,6 +29,83 @@ matrix3_determinant(A)         → scalar det(A)
 
 ## 2. Understanding the Problem from Scratch
 
+### Big-Picture Flow
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                  3x3 LINEAR ALGEBRA PIPELINE                 │
+└──────────────────────────────────────────────────────────────┘
+
+   sensor sample v        rotation matrix R       result
+   (device frame)         (orientation)           (world frame)
+   ┌─────────┐            ┌──────────┐            ┌─────────┐
+   │ vx      │            │ r00 r01  │            │ wx      │
+   │ vy      │ ─────▶     │ r10 r11  │ ─────▶     │ wy      │
+   │ vz      │            │ r20 r21  │            │ wz      │
+   └─────────┘            └──────────┘            └─────────┘
+        │                       │                       │
+        ▼                       ▼                       ▼
+   matrix3_mul_vector3 ──── apply R ──────────▶ classifier
+
+   ┌─────────┐  matrix3_   ┌─────────┐  matrix3_   ┌─────────┐
+   │   R1    │ ─multiply─▶ │R2 x R1  │ ─multiply─▶ │R3 x R2..│
+   └─────────┘             └─────────┘             └─────────┘
+       composition of rotations  ────▶  cumulative orientation
+
+   ┌────────────────────────────────────────────────────────┐
+   │ INVARIANTS (rotation matrix):                          │
+   │   R x R^T = I        det(R) = +1     |row_i| = 1       │
+   │   row_i . row_j = 0 (i!=j)           orthonormal basis │
+   └────────────────────────────────────────────────────────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Matrix-matrix multiply is just nine independent     │
+│ row-dot-column scalar reductions; no result cell    │
+│ depends on any other, so the whole thing is         │
+│ embarrassingly parallel.                            │
+└─────────────────────────────────────────────────────┘
+
+### Row-by-Column Dot Product Geometry
+
+```
+Computing AB[i][j] = (row i of A) . (column j of B)
+
+      column j of B
+      ┌─┐
+      │ │ ◀── slide cursor j across columns 0..2
+      │ │
+      │ │
+      └─┘
+       │
+       │  dot
+       ▼
+row i  ▶ ── ── ── ── ▶  AB[i][j]
+of A   │              │
+       │   ▲          │
+       │   │ slide    │
+       │   │ cursor i │
+       │   │ down     │
+       │  rows 0..2
+
+EVOLUTION ACROSS THE 9 OUTPUT CELLS (column-major sweep):
+
+      t=1     t=2     t=3     t=4     t=5     t=6     t=7     t=8     t=9
+   ┌──────┬──────┬──────┬──────┬──────┬──────┬──────┬──────┬──────┐
+   │AB[00]│AB[01]│AB[02]│AB[10]│AB[11]│AB[12]│AB[20]│AB[21]│AB[22]│
+   └──────┴──────┴──────┴──────┴──────┴──────┴──────┴──────┴──────┘
+   row0    row0    row0    row1    row1    row1    row2    row2    row2
+   .col0   .col1   .col2   .col0   .col1   .col2   .col0   .col1   .col2
+
+After all 9 cells:
+   ┌──────────────┐    each cell required 3 muls + 2 adds
+   │ AB[0][0..2]  │    9 cells x 3 muls = 27 muls total
+   │ AB[1][0..2]  │    9 cells x 2 adds = 18 adds total
+   │ AB[2][0..2]  │
+   └──────────────┘
+```
+
 ### What is a Matrix?
 
 A matrix is a rectangular array of numbers. A 3x3 matrix has 3 rows and 3 columns:
@@ -217,6 +294,165 @@ det = 0*(0) - (-1)*(1) + 0*(0) = 0 + 1 + 0 = 1  ✓ (rotation matrix)
 ---
 
 ## 4. Approach and Algorithm
+
+### Step-by-Step Trace Table (3x3 multiply)
+
+```
+A = [[1,2,3],[4,5,6],[7,8,9]]    B = [[1,0,0],[0,1,0],[0,0,1]]
+(B is the identity, so AB should equal A)
+
+i  j  k    A[i][k]  B[k][j]   product   AB[i][j]_running
+─  ─  ─    ───────  ───────   ───────   ────────────────
+0  0  0      1        1         1            1
+0  0  1      2        0         0            1
+0  0  2      3        0         0            1   ◀ AB[0][0]=1
+0  1  0      1        0         0            0
+0  1  1      2        1         2            2
+0  1  2      3        0         0            2   ◀ AB[0][1]=2
+0  2  0      1        0         0            0
+0  2  1      2        0         0            0
+0  2  2      3        1         3            3   ◀ AB[0][2]=3
+1  0  0      4        1         4            4
+1  0  1      5        0         0            4
+1  0  2      6        0         0            4   ◀ AB[1][0]=4
+... (continues row by row)
+2  2  2      9        1         9            9   ◀ AB[2][2]=9
+
+Result: AB = A (since B = I).  27 muls, 18 adds total.
+```
+
+### Sequence: Cell Update Order in the 3x3 Grid
+
+```
+Triple-loop visits cells in row-major order:
+
+    column:   0       1       2
+  row 0:  ┌───┐ ──▶ ┌───┐ ──▶ ┌───┐
+          │ 1 │     │ 2 │     │ 3 │
+          └───┘     └───┘     └───┘
+            │ wrap to next row
+            ▼
+  row 1:  ┌───┐ ──▶ ┌───┐ ──▶ ┌───┐
+          │ 4 │     │ 5 │     │ 6 │
+          └───┘     └───┘     └───┘
+            │
+            ▼
+  row 2:  ┌───┐ ──▶ ┌───┐ ──▶ ┌───┐
+          │ 7 │     │ 8 │     │ 9 │
+          └───┘     └───┘     └───┘
+
+Inside each cell: inner-k loop iterates 3 times (dot product reduction).
+```
+
+### Mini-Example: 2x2 viewed as Sub-problem of 3x3
+
+```
+A = | 1  2  0 |    B = | 5  6  0 |
+    | 3  4  0 |        | 7  8  0 |
+    | 0  0  1 |        | 0  0  1 |
+
+Top-left 2x2 multiply embedded in 3x3:
+  AB[0][0] = 1*5 + 2*7 + 0*0 = 19
+  AB[0][1] = 1*6 + 2*8 + 0*0 = 22
+  AB[1][0] = 3*5 + 4*7 + 0*0 = 43
+  AB[1][1] = 3*6 + 4*8 + 0*0 = 50
+  AB[2][2] = 0+0+1*1 = 1, all other 3rd-row/col cells are 0
+
+AB = | 19  22  0 |
+     | 43  50  0 |
+     |  0   0  1 |
+```
+
+### Edge Case 1: Identity Matrix (Verification)
+
+```
+I * I = I  (must hold)
+
+I = | 1 0 0 |
+    | 0 1 0 |
+    | 0 0 1 |
+
+I*I[i][j] = sum_k I[i][k]*I[k][j]
+          = I[i][i]*I[i][j]  (only k=i contributes since I[i][k]=0 for k!=i)
+          = I[i][j]                                                ✓
+
+Also: I * v = v for ANY v
+  r[0] = 1*v[0] + 0*v[1] + 0*v[2] = v[0]
+  r[1] = 0*v[0] + 1*v[1] + 0*v[2] = v[1]
+  r[2] = 0*v[0] + 0*v[1] + 1*v[2] = v[2]                          ✓
+```
+
+### Edge Case 2: Rotation by 90 Degrees (Composition)
+
+```
+Rz(90) applied 4 times must give identity (full revolution):
+
+  Rz(90)^1 = | 0 -1  0 |   Rz(90)^2 = | -1  0  0 |
+             | 1  0  0 |               |  0 -1  0 |
+             | 0  0  1 |               |  0  0  1 |
+
+  Rz(90)^3 = | 0  1  0 |   Rz(90)^4 = |  1  0  0 |
+             |-1  0  0 |               |  0  1  0 | = I  ✓
+             | 0  0  1 |               |  0  0  1 |
+
+Step-by-step compose Rz^2 from Rz * Rz:
+  Rz^2[0][0] = 0*0 + (-1)*1 + 0*0 = -1
+  Rz^2[0][1] = 0*(-1) + (-1)*0 + 0*0 = 0
+  Rz^2[1][0] = 1*0 + 0*1 + 0*0 = 0
+  Rz^2[1][1] = 1*(-1) + 0*0 + 0*0 = -1
+```
+
+### Edge Case 3: Transpose Properties
+
+```
+(A^T)^T = A          (transpose is involution)
+(A*B)^T = B^T * A^T  (transpose of product reverses order)
+(A^T)[i][j] = A[j][i]
+
+Concrete check on A = [[1,2,3],[4,5,6],[7,8,9]]:
+  A^T = [[1,4,7],[2,5,8],[3,6,9]]
+  (A^T)^T = [[1,2,3],[4,5,6],[7,8,9]] = A  ✓
+
+Symmetric matrix: A = A^T
+  Example: | 1 2 3 |
+           | 2 5 6 |
+           | 3 6 9 |   (rows = columns)
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ For rotation matrices, transpose IS the inverse —   │
+│ no Gaussian elimination needed. R^T undoes R in 9   │
+│ swaps instead of an O(n^3) inversion.               │
+└─────────────────────────────────────────────────────┘
+
+### Comparison: 3x3 Multiply Implementation Strategies
+
+```
+┌─────────────────┬──────────┬──────────────┬──────────────┐
+│ APPROACH        │ MULS     │ BEST FOR     │ TRADEOFF     │
+├─────────────────┼──────────┼──────────────┼──────────────┤
+│ Triple loop     │ 27       │ n=3, fixed   │ Simple,      │
+│ (naive)         │          │ size, embed  │ cache-warm   │
+├─────────────────┼──────────┼──────────────┼──────────────┤
+│ Strassen        │ 7 mat    │ n>=64        │ Recursion    │
+│ recursion       │ recursive│ large dense  │ overhead;    │
+│                 │ (per     │              │ numerical    │
+│                 │ level)   │              │ stability    │
+│                 │          │              │ slightly off │
+├─────────────────┼──────────┼──────────────┼──────────────┤
+│ SIMD            │ 27 muls  │ Hexagon DSP, │ Needs        │
+│ (vdmpy/HVX,     │ but in 3 │ ARM Neon,    │ aligned data;│
+│  Neon, AVX)     │ vec ops  │ x86 AVX      │ portability  │
+├─────────────────┼──────────┼──────────────┼──────────────┤
+│ cuBLAS / GPU    │ k*n^3    │ n>>1024,     │ Launch       │
+│                 │ blocked  │ batches of   │ latency      │
+│                 │ on tiles │ matrices     │ kills 3x3    │
+└─────────────────┴──────────┴──────────────┴──────────────┘
+
+Rule of thumb at n=3: triple loop wins. At n=64: SIMD wins.
+At n=512: Strassen recursion + tile SIMD wins. At n>2048: GPU wins.
+```
 
 ### Triple Nested Loop (Naive O(n^3))
 

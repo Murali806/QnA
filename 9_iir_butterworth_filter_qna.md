@@ -138,6 +138,75 @@ Comparison:
 
 ---
 
+### Big-Picture Flow — IIR Filter Per-Sample Pipeline
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│              3RD-ORDER IIR — DIRECT FORM I PER-SAMPLE PIPELINE         │
+└────────────────────────────────────────────────────────────────────────┘
+
+   ┌────────────────────────┐
+   │ INPUT: x[n] (one sample)│
+   └────────────┬────────────┘
+                │
+                ▼
+   ┌────────────────────────┐
+   │ SHIFT x_buf:           │
+   │  [x[n-1],...,x[n-3]]   │
+   │   → [x[n], x[n-1],     │
+   │      x[n-2]]           │
+   └────────────┬────────────┘
+                │
+                ▼
+   ┌────────────────────────┐      ┌────────────────────────┐
+   │ FEEDFORWARD            │      │ FEEDBACK               │
+   │ y_ff = b·x_buf         │      │ y_fb = a[1..3]·y_buf   │
+   │      = b[0]*x[n] +     │      │      = a[1]*y[n-1] +   │
+   │        b[1]*x[n-1] +   │      │        a[2]*y[n-2] +   │
+   │        b[2]*x[n-2] +   │      │        a[3]*y[n-3]     │
+   │        b[3]*x[n-3]     │      │ (a[0]=1, skipped)      │
+   └────────────┬────────────┘      └────────────┬────────────┘
+                │                                 │
+                └──────────────┬─────────────────┘
+                               ▼
+                ┌────────────────────────┐
+                │ y[n] = y_ff − y_fb     │
+                │ (one sample of output) │
+                └────────────┬────────────┘
+                             │
+                             ▼
+                ┌────────────────────────┐
+                │ SHIFT y_buf:           │
+                │  [y[n-1],...,y[n-3]]   │
+                │   → [y[n], y[n-1],     │
+                │      y[n-2]]           │
+                └────────────┬────────────┘
+                             │
+                             ▼
+                ┌────────────────────────┐
+                │ OUTPUT: y[n]           │
+                │ (next sample reuses    │
+                │  updated x_buf, y_buf) │
+                └────────────────────────┘
+
+Per-sample cost (3rd order):
+  4 multiplies (feedforward) + 3 multiplies (feedback) = 7 MACs
+  3 adds + 3 adds + 1 subtract = 7 adds
+  2 buffer shifts (3 elements each) — typically 6 element copies
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The feedback path (y_buf) is what makes it IIR —    │
+│ each output is fed back to influence future samples │
+│ → infinite (decaying) impulse response with very    │
+│ few coefficients vs. the FIR equivalent.            │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
 ## 3. State Diagram — Direct Form II Transposed
 
 The most numerically stable form for fixed-point and floating-point IIR. It minimises the state registers and avoids intermediate large values.
@@ -305,6 +374,112 @@ Summary of step response:
 n:    0       1       2       3       4       5       6       7
 y[n]: 0.0026  0.0106  0.0384  0.0935  0.1753  0.2786  0.3957  0.5182
       (converging toward 1.0 as n → ∞)
+```
+
+### State-Evolution: Delay Lines x_buf[3], y_buf[3] Across 5 Samples
+
+Direct Form I delay lines after each sample is processed.
+Display: index 0 = newest, index 2 = oldest.
+
+```
+                       x_buf[0..2]                y_buf[0..2]              y[n]
+                       ───────────                ───────────              ────
+INITIAL (before n=0)   [0.000, 0.000, 0.000]      [0.000, 0.000, 0.000]    —
+
+After n=0 (x=1):       [1.000, 0.000, 0.000]      [0.0026, 0.000, 0.000]   0.00259
+                         ▲ x[0]=1 shifted in        ▲ y[0] just computed
+
+After n=1 (x=1):       [1.000, 1.000, 0.000]      [0.0166, 0.0026, 0.000]  0.01659
+                              ▲ x[0] aged to x[-1]       ▲ y[0] aged
+
+After n=2 (x=1):       [1.000, 1.000, 1.000]      [0.0502, 0.0166, 0.0026] 0.05015
+                                     ▲ x_buf full        ▲ y_buf filling
+
+After n=3 (x=1):       [1.000, 1.000, 1.000]      [0.1098, 0.0502, 0.0166] 0.10979
+                       (steady — all x's are 1)    ▲ y_buf full
+
+After n=4 (x=1):       [1.000, 1.000, 1.000]      [0.1896, 0.1098, 0.0502] 0.18956
+                                                          ▲ oldest dropped
+
+After n=5 (x=1):       [1.000, 1.000, 1.000]      [0.2819, 0.1896, 0.1098] 0.28193
+                                                  (climbing toward 1.0)
+```
+
+ASCII bar chart of y[n] envelope:
+
+```
+y[n]
+1.00 |
+0.50 |                                         ████
+0.25 |                                  ████   ████
+0.20 |                                  ████   ████
+0.15 |                          ████   ████   ████
+0.10 |                  ████   ████   ████   ████
+0.05 |                  ████   ████   ████   ████
+0.02 |          ████   ████   ████   ████   ████
+0.00 |  ████   ████   ████   ████   ████   ████
+     +─────────────────────────────────────────────  n
+       0      1      2      3      4      5
+```
+
+### Step-by-Step Trace Table — Step Response (5 samples)
+
+| n | x[n] | x_buf (newest→oldest) | y_buf (newest→oldest)     | b·x_buf  | a[1..3]·y_buf | y[n]    |
+|---|------|------------------------|----------------------------|----------|---------------|---------|
+| 0 |  1   | [1, 0, 0]              | [0,        0,       0]     | 0.002592 |  0            | 0.00259 |
+| 1 |  1   | [1, 1, 0]              | [0.00259,  0,       0]     | 0.010368 | -0.006218     | 0.01659 |
+| 2 |  1   | [1, 1, 1]              | [0.01659,  0.00259, 0]     | 0.018144 | -0.034994     | 0.05015 |
+| 3 |  1   | [1, 1, 1]              | [0.05015,  0.01659, 0.00259]| 0.020735 | -0.089060    | 0.10979 |
+| 4 |  1   | [1, 1, 1]              | [0.10979,  0.05015, 0.01659]| 0.020735 | -0.168826    | 0.18956 |
+
+(`a[1..3]·y_buf` column shows −y_fb so y[n] = b·x_buf + entry; the table reflects
+the sign-corrected feedback contribution to the running sum.)
+
+### Sequence/Timeline: Input Sample Stream → Filter → Output Stream
+
+```
+INPUT STREAM (sampled at fs = 25 Hz, sample period = 40 ms)
+
+t (ms):    0      40     80    120    160    200    240    280
+x[n]:      1      1      1      1      1      1      1      1
+           │      │      │      │      │      │      │      │
+           ▼      ▼      ▼      ▼      ▼      ▼      ▼      ▼
+        ┌─────┐┌─────┐┌─────┐┌─────┐┌─────┐┌─────┐┌─────┐┌─────┐
+        │SHIFT││SHIFT││SHIFT││SHIFT││SHIFT││SHIFT││SHIFT││SHIFT│  shift x_buf
+        │MAC×8││MAC×8││MAC×8││MAC×8││MAC×8││MAC×8││MAC×8││MAC×8│  7 MACs+sub
+        │SHIFT││SHIFT││SHIFT││SHIFT││SHIFT││SHIFT││SHIFT││SHIFT│  shift y_buf
+        └──┬──┘└──┬──┘└──┬──┘└──┬──┘└──┬──┘└──┬──┘└──┬──┘└──┬──┘
+           │      │      │      │      │      │      │      │
+           ▼      ▼      ▼      ▼      ▼      ▼      ▼      ▼
+y[n]:    0.003  0.017  0.050  0.110  0.190  0.282  0.380  0.479
+           ╲      │      │      │      │      │      │     ╱
+            ╲     │      │      │      │      │      │    ╱
+             ╲────┴──────┴──────┴──────┴──────┴──────┴───╱
+              smooth ramp toward 1.0 (DC gain)
+
+OUTPUT STREAM (filtered, same fs):
+                                                     ╭─── ~1.0
+                                              ╭──────╯
+                                       ╭──────╯
+                                ╭──────╯
+                         ╭──────╯
+                  ╭──────╯
+           ╭──────╯
+   ────────╯
+   t=0   40   80  120  160  200  240  280  ms
+
+Real-time budget per sample @ 25 Hz: 40 ms.
+Actual filter compute on Hexagon ADSP: < 1 us → easily met.
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The first ~3 samples are the "warm-up transient":   │
+│ y_buf has zeros, so feedback is silent. Real signal │
+│ analysis must discard or compensate for this period │
+│ — about ~1/fc seconds in duration.                  │
+└─────────────────────────────────────────────────────┘
 ```
 
 ### Convergence check
@@ -646,6 +821,63 @@ n:    0        1        2        3        4        5        6        7
 y[n]: 0.00259  0.01659  0.05015  0.10979  0.18956  0.28193  0.38002  0.47897
 ```
 
+### Mini-Example — Impulse Response (delta input)
+
+```
+Input: x = [1, 0, 0, 0, 0, ...]   (Kronecker delta at n=0)
+
+Coefficients (Set 0 as before):
+  b = [0.0025919, 0.0077757, 0.0077757, 0.0025919]
+  a = [1.0, -2.3989594, 1.9654812, -0.5457869]
+
+n=0, x=1:
+  y[0] = b[0]*1 + 0 = 0.0025919
+
+n=1, x=0:
+  y[1] = b[0]*0 + b[1]*1 + 0 + 0
+       - a[1]*y[0]
+       = 0.0077757 + 2.3989594*0.0025919
+       = 0.0077757 + 0.0062177
+       = 0.0139934
+
+n=2, x=0:
+  y[2] = 0 + 0 + b[2]*1 + 0
+       - a[1]*y[1] - a[2]*y[0]
+       = 0.0077757 + 2.3989594*0.0139934 − 1.9654812*0.0025919
+       = 0.0077757 + 0.0335697  − 0.0050945
+       = 0.0362509
+
+n=3, x=0:
+  y[3] = 0 + 0 + 0 + b[3]*1
+       - a[1]*y[2] - a[2]*y[1] - a[3]*y[0]
+       = 0.0025919 + 2.3989594*0.0362509 − 1.9654812*0.0139934 + 0.5457869*0.0025919
+       = 0.0025919 + 0.0869646  − 0.0275005 + 0.0014146
+       = 0.0634706
+
+For n ≥ 4, x=0: y[n] becomes purely recursive:
+  y[n] = a[1]*(-1)*y[n-1] - a[2]*y[n-2] - a[3]*y[n-3] (using sign convention)
+
+Impulse response (decaying ringing — characteristic of IIR):
+  n:    0       1       2       3       4       5       6       7
+  y[n]: 0.0026  0.0140  0.0363  0.0635  0.0791  0.0828  0.0768  0.0648
+                                ▲ peak at n=3 (group delay)
+                                       ▼ decaying oscillation
+                                       (poles inside unit circle ⇒ stable)
+
+Verify stability: sum of |y[n]| over n→∞ converges (BIBO stable).
+For Butterworth, all poles strictly inside z=1 → guaranteed stable.
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Stability hinges on pole locations: |poles| < 1.    │
+│ Numerical errors in fixed-point can shift a pole    │
+│ outside the unit circle → output explodes. Always   │
+│ check coefficient quantization in production code.  │
+└─────────────────────────────────────────────────────┘
+```
+
 ---
 
 ## 8. Complexity Analysis
@@ -680,6 +912,68 @@ Fixed-point note:
 ---
 
 ## 9. Follow-up / Optimization
+
+### Comparison: IIR vs FIR vs Other Filter Families
+
+| Property              | FIR              | IIR (Butterworth) | IIR (Chebyshev I) | IIR (Elliptic)  | Moving Average  |
+|-----------------------|------------------|--------------------|--------------------|------------------|-----------------|
+| Stability             | always stable    | conditionally stable | conditionally     | conditionally    | always          |
+| Phase response        | linear (typesym) | non-linear         | non-linear         | non-linear       | non-linear      |
+| Coeffs for sharp cut  | many (50-200+)   | few (4-10)         | fewer than BW      | fewest           | none — slow rolloff |
+| Passband ripple       | none (window-dep)| none (max flat)    | yes                | yes              | none            |
+| Stopband attenuation  | excellent        | gradual            | sharper            | sharpest         | poor            |
+| Group delay           | constant (lin ph)| varies w/freq      | varies             | varies           | constant        |
+| Numerical sensitivity | low (no feedback)| medium             | medium-high        | high             | very low        |
+| Memory state          | order N          | order N (DF-II Trans) | order N         | order N          | window length   |
+| Use cases             | audio EQ, comms  | sensor LPF (this)  | audio xover        | comms preselect  | smoothing       |
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ For sensor pre-filtering on a tight MAC budget,     │
+│ a 3rd-order Butterworth IIR (8 MACs/sample) beats   │
+│ a 50-tap FIR (50 MACs/sample) at the same cutoff —  │
+│ at the cost of non-linear phase, which doesn't      │
+│ matter for step-counting peak detection.            │
+└─────────────────────────────────────────────────────┘
+```
+
+### Edge Case: Filter Reset Mid-Stream After Long Saturation
+
+```
+Scenario: device dropped, accelerometer pegs at +/-FS for 200 ms.
+          Filter state y_buf accumulates extreme values.
+
+  y_buf at saturation onset: [16.0, 16.0, 16.0]   (saturated to FS)
+  Real signal returns to ~9.8 m/s² (gravity), but y_buf still holds 16.0.
+
+  Result: filter "rings" for ~3/fc seconds (~1.5 s at fc=2Hz).
+          During this window, peak detection fires false steps.
+
+Three production strategies:
+
+  1. HARD RESET on saturation detection:
+       if abs(x[n]) > SAT_THRESHOLD for K consecutive samples:
+           x_buf[*] = 0; y_buf[*] = 0;
+           skip output for next 3*N samples (warm-up zone)
+       Pros: clean recovery.
+       Cons: discontinuity in output, observable as "blip".
+
+  2. SOFT RESET (state interpolation):
+       set x_buf[*] = current_x; y_buf[*] = current_x * DC_gain;
+       i.e., assume the filter has been at steady-state for x[n].
+       Pros: no discontinuity, no warm-up.
+       Cons: wrong if signal isn't actually steady.
+
+  3. CASCADED LIMITER:
+       clamp(x[n], -SAT, +SAT) before feeding to filter.
+       Pros: bounded state always; no reset needed.
+       Cons: distortion during true transients (rare in pedometer signal).
+
+The pedometer code uses approach #3: input clamping prevents y_buf from
+ever exceeding ~3x DC_gain*SAT. Combined with the slow LPF, this gives
+graceful degradation under shock without any explicit reset logic.
+```
 
 ### Q: Why Direct Form II Transposed and not Direct Form I?
 

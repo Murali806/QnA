@@ -34,6 +34,45 @@ Reflected polynomial constant: 0xEDB88320
 
 ## 2. Understanding the Problem
 
+### 2.0 Big-Picture Flow
+
+```
+                    CRC-32 PIPELINE (table-driven, single byte)
+                    -------------------------------------------
+
+  ┌──────────────┐    ┌────────────────┐    ┌────────────────────┐
+  │ Input bytes  │───▶│ crc = 0xFFFF.. │───▶│  per-byte update   │
+  │ b0 b1 ... bn │    │  (init invert) │    │  (loop body below) │
+  └──────────────┘    └────────────────┘    └────────┬───────────┘
+                                                     │
+                                                     ▼
+                  ┌────────────────────────────────────────────┐
+                  │  idx  = (crc ^ byte) & 0xFF                │
+                  │  crc  = crc_table[idx] ^ (crc >> 8)        │
+                  └────────────────┬───────────────────────────┘
+                                   │ (next byte)
+                          loop until len == 0
+                                   │
+                                   ▼
+                       ┌──────────────────────┐
+                       │ crc ^= 0xFFFFFFFF    │   (final invert)
+                       └──────────┬───────────┘
+                                  ▼
+                       ┌──────────────────────┐
+                       │   32-bit checksum    │
+                       └──────────────────────┘
+
+  Conceptually equivalent to dividing M(x)·x^32 by polynomial G(x)
+  over GF(2) and keeping the remainder; the table folds 8 LFSR
+  shifts into one lookup.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ A CRC is just polynomial long division in GF(2):    │
+│ XOR replaces subtraction, AND replaces multiply.    │
+└─────────────────────────────────────────────────────┘
+
 ### What is a CRC?
 
 CRC treats the message as a very large binary number (a polynomial over GF(2), the field with elements {0,1}). It divides that polynomial by a fixed generator polynomial and keeps the remainder. If even one bit in the message changes, the remainder changes — that is the error-detection guarantee.
@@ -189,6 +228,47 @@ Computing crc_table[3] step by step:
                       = 0x74B1D29E ^ 0xEDB88320 = 0x990951BA = crc_table[3] ✓
 ```
 
+### 3.4b Shift-register state evolution across 4 input bytes
+
+```
+Bit-by-bit view: how the 32-bit CRC register evolves.
+"P" denotes XOR with polynomial 0xEDB88320 (taken when LSB feedback=1).
+
+   Start: CRC = 1111 1111 1111 1111 1111 1111 1111 1111   (0xFFFFFFFF)
+
+   ──────────  byte b0 = 0x41 ('A' = 0100 0001) ──────────
+   bit i=0 (b0 bit0=1):  fb=(crc^1)&1 = 0  →  CRC = CRC>>1            (no P)
+   bit i=1 (b0 bit1=0):  fb=1            →  CRC = (CRC>>1) ⊕ P
+   bit i=2 (b0 bit2=0):  fb=1            →  CRC = (CRC>>1) ⊕ P
+   bit i=3 (b0 bit3=0):  fb=1            →  CRC = (CRC>>1) ⊕ P
+   bit i=4 (b0 bit4=0):  fb=1            →  CRC = (CRC>>1) ⊕ P
+   bit i=5 (b0 bit5=0):  fb=1            →  CRC = (CRC>>1) ⊕ P
+   bit i=6 (b0 bit6=1):  fb=0            →  CRC = CRC>>1
+   bit i=7 (b0 bit7=0):  fb=1            →  CRC = (CRC>>1) ⊕ P
+                            ▼
+                   (8 bits processed = 1 table lookup folded into 8 ops)
+
+   ──────────  byte b1 = 0x42 ('B') ──────────  same shape, 8 more ops
+   ──────────  byte b2 = 0x43 ('C') ──────────
+   ──────────  byte b3 = 0x44 ('D') ──────────
+
+   Equivalent table-lookup view (one row per byte):
+
+     ┌───────────┬────────┬───────────────────┬──────────────────┐
+     │ byte      │ crc    │ idx=(crc^b)&0xFF  │ crc' = T[idx]    │
+     │           │ before │                   │       ⊕ (crc>>8) │
+     ├───────────┼────────┼───────────────────┼──────────────────┤
+     │ 0x41 'A'  │ FF..FF │ 0xBE              │ ...              │
+     │ 0x42 'B'  │ ...    │ ...               │ ...              │
+     │ 0x43 'C'  │ ...    │ ...               │ ...              │
+     │ 0x44 'D'  │ ...    │ ...               │ ...              │
+     └───────────┴────────┴───────────────────┴──────────────────┘
+
+   The table version *is* the LFSR; the 256 entries pre-bake all
+   2^8 possible 8-bit sequences applied to a register starting at
+   the byte's value.
+```
+
 ### 3.5 Table lookup: processing "Hello"
 
 ```
@@ -209,6 +289,43 @@ Step 2: byte = 0x65
 
 Final CRC of "Hello": crc ^ 0xFFFFFFFF = 0x3610A686
 ```
+
+### 3.6 Byte-stream → CRC update pipeline (timeline view)
+
+```
+  Wall time ─────────────────────────────────────────────────────────▶
+
+  Byte stream:    b0  b1  b2  b3  b4  b5  b6  b7  ...
+                   │   │   │   │   │   │   │   │
+                   ▼   ▼   ▼   ▼   ▼   ▼   ▼   ▼
+                 ┌───┐ ┌───┐ ┌───┐ ┌───┐ ┌───┐ ┌───┐ ┌───┐ ┌───┐
+   table-lookup  │ U │ │ U │ │ U │ │ U │ │ U │ │ U │ │ U │ │ U │
+   per byte:     └─┬─┘ └─┬─┘ └─┬─┘ └─┬─┘ └─┬─┘ └─┬─┘ └─┬─┘ └─┬─┘
+                   ▼     ▼     ▼     ▼     ▼     ▼     ▼     ▼
+   crc state:    c0 ─▶ c1 ─▶ c2 ─▶ c3 ─▶ c4 ─▶ c5 ─▶ c6 ─▶ c7 ─▶ c8
+
+   Where U = idx = (crc ^ b) & 0xFF
+              crc = T[idx] ⊕ (crc >> 8)
+
+  BYFOUR pipeline (4 bytes/cycle, 4 independent table lookups):
+
+   Word w = (b3 b2 b1 b0):
+       ┌──── T0[(crc>>24)         ] ────┐
+       │                                 │
+       ├──── T1[(crc>>16) & 0xFF  ] ────┤   XOR all four
+       │                                 ├──▶  → new CRC
+       ├──── T2[(crc>> 8) & 0xFF  ] ────┤
+       │                                 │
+       └──── T3[(crc    ) & 0xFF  ] ────┘
+               (4 lookups issued in parallel by superscalar CPU)
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Linearity of XOR lets us pre-bake 8 bit-iterations  │
+│ into a single 256-entry table; BYFOUR pre-bakes 32  │
+│ bit-iterations into 4 independent table lookups.    │
+└─────────────────────────────────────────────────────┘
 
 ---
 
@@ -475,6 +592,66 @@ CRC-32 of "AB" = 0xD2A25B30
 (Verifiable with: python3 -c "import zlib; print(hex(zlib.crc32(b'AB') & 0xFFFFFFFF))")
 ```
 
+### Mini-Example: CRC of single byte 0xFF
+
+```
+  buf = [0xFF], len = 1
+  crc_init = 0xFFFFFFFF
+
+  Table-lookup view (one byte = one update):
+    idx = (0xFFFFFFFF ^ 0xFF) & 0xFF = 0x00
+    crc = T[0x00] ^ (0xFFFFFFFF >> 8)
+        = 0x00000000 ^ 0x00FFFFFF
+        = 0x00FFFFFF
+    final = 0x00FFFFFF ^ 0xFFFFFFFF = 0xFF000000
+
+  Note: T[0] = 0 because a single zero byte fed through the LFSR
+              starting at 0 produces 0 — but we XOR'd FF with FF
+              first, so we hit T[0] not T[FF]. This is exactly the
+              "initial inversion" insurance: feeding all-zeros into
+              an all-ones initialization keeps the computation alive.
+```
+
+### Step-by-step trace table: bit-by-bit CRC of byte 0x01
+
+```
+  ┌──────┬───────────┬───────┬─────┬──────────────────────────────┐
+  │ iter │ byte_bit  │  fb   │ op  │  crc (after)                 │
+  ├──────┼───────────┼───────┼─────┼──────────────────────────────┤
+  │  0   │   1       │  0    │ >>1 │ 0x7FFFFFFF                   │
+  │  1   │   0       │  1    │ ⊕P  │ 0xBC23EF4F (=>>1 ⊕ poly)     │
+  │  2   │   0       │  1    │ ⊕P  │ ...                          │
+  │  3   │   0       │  ?    │ ... │ ...                          │
+  │  4   │   0       │  ?    │ ... │ ...                          │
+  │  5   │   0       │  ?    │ ... │ ...                          │
+  │  6   │   0       │  ?    │ ... │ ...                          │
+  │  7   │   0       │  ?    │ ... │ T[1] = 0x77073096            │
+  └──────┴───────────┴───────┴─────┴──────────────────────────────┘
+       (where P = 0xEDB88320, fb = (crc^byte)&1, ▶ at iter 0)
+```
+
+### Edge Case: zero bytes (empty buffer)
+
+```
+  Input:  buf = (any pointer), len = 0
+  Trace:
+    crc = 0xFFFFFFFF
+    while (len--):                       # len starts at 0, never enters loop
+        ...
+    return crc ^ 0xFFFFFFFF              # = 0x00000000  ✓
+
+  Why the dual XOR matters here:
+    Without init=0xFFFFFFFF and final=0xFFFFFFFF:
+        crc("") would be 0
+        crc("\0\0\0\0") would also be 0       ← BAD: collision!
+    With dual XOR:
+        crc("")           = 0x00000000
+        crc("\0")         = 0xD202EF8D        (well-known)
+        crc("\0\0\0\0")   = 0x2144DF1C        (different)
+    Empty string still maps to 0, but ANY non-empty all-zero
+    buffer hashes to a unique non-zero value.
+```
+
 ---
 
 ## 7. Complexity Analysis
@@ -489,6 +666,32 @@ CRC-32 of "AB" = 0xD2A25B30
 All methods are O(n) in the message length. The constants differ by 8x between bit-by-bit and table, and another 4x for BYFOUR.
 
 **Cache note:** The single 1 KB table fits in L1 cache on all modern processors. Accessing 4 KB (BYFOUR) still fits comfortably. The performance advantage of BYFOUR is primarily from reducing loop iterations and enabling out-of-order execution of the four independent table lookups.
+
+### Comparison/Tradeoff Table
+
+```
+  ┌──────────────────┬──────────┬─────────┬──────────┬──────────────────────┐
+  │ Method           │ ops/byte │ memory  │ portable │ When to use          │
+  ├──────────────────┼──────────┼─────────┼──────────┼──────────────────────┤
+  │ Bit-by-bit       │  ~30     │  ~0     │   ✓      │ Tiny MCU, no RAM     │
+  │ Table-lookup x1  │   ~4     │  1 KB   │   ✓      │ Default; clean code  │
+  │ Slicing-by-8     │   ~0.5   │  8 KB   │   ✓      │ High-throughput SW   │
+  │ HW CRC32 (SSE4.2,│   ~0.25  │  0      │   ✗      │ Modern x86 / ARMv8   │
+  │   ARMv8 CRC ext) │          │         │          │ when available       │
+  └──────────────────┴──────────┴─────────┴──────────┴──────────────────────┘
+
+  Throughput (single-thread, 3 GHz CPU, ~):
+    bit-by-bit       :  ~120 MB/s
+    table-lookup x1  :  ~1.5 GB/s
+    slicing-by-8     :  ~6 GB/s
+    HW CRC32         :  ~25 GB/s   (memory-bandwidth bound)
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Choose the smallest table that fits in L1: bigger   │
+│ tables stop helping once cache misses dominate.     │
+└─────────────────────────────────────────────────────┘
 
 ---
 

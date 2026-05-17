@@ -41,6 +41,139 @@ Observations: features extracted from accelerometer + gyroscope at 25 Hz
 
 ## 2. Understanding the Problem
 
+### Big-Picture Flow
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│              VITERBI HMM DECODING PIPELINE                    │
+└───────────────────────────────────────────────────────────────┘
+
+  Observations (sensor features)         HMM parameters
+  o_0  o_1  o_2 ... o_{T-1}              pi[s], A[s][s'], B[s][t]
+   │    │    │      │                       │
+   ▼    ▼    ▼      ▼                       │
+  ┌──────────────────────────┐              │
+  │   FORWARD PASS (DP)      │ ◀────────────┘
+  │   v[s][t]  = max_{s'} [  │   build trellis with
+  │     v[s'][t-1]*A[s'][s]  │   MAX aggregation
+  │   ] * B[s][t]            │
+  │   bp[s][t] = argmax_{s'} │   record backpointers
+  └──────────────────────────┘
+              │
+              ▼ at t=T-1
+  ┌──────────────────────────┐
+  │  argmax over states      │   pick best terminal cell
+  │  s* = argmax v[s][T-1]   │
+  └──────────────────────────┘
+              │
+              ▼ traceback
+  ┌──────────────────────────┐
+  │  TRACEBACK (linear)      │   follow bp pointers
+  │  path[T-1] = s*          │   right-to-left
+  │  path[t]   = bp[path[    │
+  │              t+1]][t+1]  │
+  └──────────────────────────┘
+              │
+              ▼
+  Decoded path: s_0 -> s_1 -> ... -> s_{T-1}
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Viterbi exploits optimal substructure: the best     │
+│ path ending at (s, t) only depends on the best path │
+│ to each predecessor at t-1, never on HOW we got     │
+│ there. This collapses S^T enumeration into S^2 * T. │
+└─────────────────────────────────────────────────────┘
+
+### Trellis Diagram with States on Y, Time on X
+
+```
+States ▲
+       │
+Run    ●─────●─────●─────●            (S=3 states stacked)
+       │\   /│\   /│\   /│
+       │ \ / │ \ / │ \ / │
+       │  X  │  X  │  X  │            transitions: every state at t
+       │ / \ │ / \ │ / \ │            connects to every state at t+1
+Walk   ●─────●─────●─────●
+       │\   /│\   /│\   /│
+       │ \ / │ \ / │ \ / │
+       │  X  │  X  │  X  │
+       │ / \ │ / \ │ / \ │
+Still  ●─────●─────●─────●
+       │
+       └─────┴─────┴─────┴────▶ time
+       t=0   t=1   t=2   t=3
+
+Each node (s, t) carries v[s][t] = best log-prob ending at s at time t.
+Each in-edge to (s, t) carries log A[s'][s] (transition cost).
+Each node also gets log B[s][t] (emission cost) added on entry.
+```
+
+### Best Path Lit Up with Arrows + Backpointers
+
+```
+   For S=3, T=4 with the worked example below, the Viterbi path
+   stays in 'Still' the entire time:
+
+States ▲
+       │
+Run    ●     ●     ●     ●
+       │     │     │     │
+       │     │     │     │
+Walk   ●     ●     ●     ●
+       │     │     │     │
+       │     │     │     │
+Still  ●═══▶●═══▶●═══▶●        ◀── BEST PATH (highlighted)
+       │
+       └─────┴─────┴─────┴────▶
+       t=0   t=1   t=2   t=3
+
+Backpointer table (bp[s][t] = predecessor at t-1):
+
+              t=0   t=1     t=2     t=3
+        Still  -   Still   Still   Still   ◀ traceback follows these
+        Walk   -   Walk    Walk    Still
+        Run    -   Still   Still   Still
+
+Traceback steps (right-to-left):
+  s* = argmax v[:][3] = Still
+  path[3] = Still
+  path[2] = bp[Still][3] = Still
+  path[1] = bp[Still][2] = Still
+  path[0] = bp[Still][1] = Still
+  Decoded: Still -> Still -> Still -> Still
+```
+
+### Sequence Timeline: Cell Update Order
+
+```
+Forward pass sweep:
+  Outer loop: t = 0, 1, 2, ..., T-1   (left to right)
+  Inner loop: s = 0, 1, ..., S-1      (each state at column t)
+  Each cell: scan all S predecessors  (S muls + S-1 compares)
+
+Time:  t=0      t=1            t=2            t=3
+       ───      ───            ───            ───
+       init     update         update         update
+       v[*][0]  v[*][1]:       v[*][2]:       v[*][3]:
+                read v[*][0]   read v[*][1]   read v[*][2]
+                write v[*][1]  write v[*][2]  write v[*][3]
+
+Each timestep: S * S = S^2 max-add ops.
+Total forward: S^2 * T ops.
+Traceback: T linear lookups (no max).
+
+Diagnostic counter timeline (S=3, T=4):
+  t=0: 3 init ops
+  t=1: 9 max-adds + 3 emissions
+  t=2: 9 max-adds + 3 emissions
+  t=3: 9 max-adds + 3 emissions
+  ────────────────────────────
+  Total: 39 ops + 4 traceback steps
+```
+
 ### What is a Hidden Markov Model?
 
 Think of it as a machine with two layers:
@@ -681,6 +814,119 @@ int main(void)
 ---
 
 ## 8. Dry Run: Additional Examples
+
+### Mini-Example: 2-State HMM, T=3 (Small Trellis)
+
+```
+States: Still=0, Walk=1
+A = [[0.9, 0.1],   # from Still
+     [0.1, 0.9]]   # from Walk
+B = [[0.7, 0.4, 0.2],   # Still emissions at t=0,1,2
+     [0.3, 0.6, 0.8]]   # Walk emissions
+pi = [0.5, 0.5]
+
+Trellis (rendered small):
+
+       t=0       t=1       t=2
+       ───       ───       ───
+Still  0.350     0.126     0.0227
+       (init)     ▲           ▲
+                  │           │
+       0.5*0.7   max         max
+                                │
+Walk   0.150     0.081     0.0584
+       (init)     ▲           ▲
+       0.5*0.3   max         max
+
+Step-by-step trace table:
+
+t  s     predecessor  prev_v   A[prev][s]   prod      B[s][t]   v[s][t]   bp
+─  ─────  ──────────   ──────   ──────────   ──────   ───────   ───────   ──
+0  Still   -            -         -           -        0.7       0.350    -
+0  Walk    -            -         -           -        0.3       0.150    -
+1  Still   Still       0.350    0.9         0.315
+           Walk        0.150    0.1         0.015
+                                            ▲ MAX=0.315 -> *0.4 = 0.126   Still
+1  Walk    Still       0.350    0.1         0.035
+           Walk        0.150    0.9         0.135
+                                            ▲ MAX=0.135 -> *0.6 = 0.081   Walk
+2  Still   Still       0.126    0.9         0.1134
+           Walk        0.081    0.1         0.0081
+                                            ▲ MAX=0.1134 -> *0.2 = 0.0227 Still
+2  Walk    Still       0.126    0.1         0.0126
+           Walk        0.081    0.9         0.0729
+                                            ▲ MAX=0.0729 -> *0.8 = 0.0584 Walk
+
+Final: argmax v[:][2] = Walk (0.0584 > 0.0227)
+Traceback: path[2]=Walk, path[1]=bp[Walk][2]=Walk, path[0]=bp[Walk][1]=Walk
+Decoded: Walk -> Walk -> Walk
+
+Despite tied initial pi, the strong Walk emissions at t=1,2 win out.
+```
+
+### Edge Case: Tied Probabilities (Multiple Optimal Paths)
+
+```
+Construct an HMM where two paths have identical Viterbi probability:
+
+S=2, T=2, pi = [0.5, 0.5]
+A = [[0.5, 0.5],
+     [0.5, 0.5]]    (uniform: any transition equally likely)
+B = [[0.5, 0.5],
+     [0.5, 0.5]]    (uniform emissions)
+
+Then ALL 4 paths have probability:
+  0.5 (pi) * 0.5 (B[s0][0]) * 0.5 (A) * 0.5 (B[s1][1]) = 0.0625
+
+Trellis:
+  v[Still][0] = 0.25, v[Walk][0] = 0.25
+  v[Still][1] = max(0.25*0.5, 0.25*0.5)*0.5 = 0.0625  -- TIE!
+  v[Walk][1]  = max(0.25*0.5, 0.25*0.5)*0.5 = 0.0625
+
+Tie-breaking strategy in code:
+  if (score > best_score)          // strict ">" -> first predecessor wins
+      best_score = score; best_prev = ss;
+
+This gives DETERMINISTIC but ARBITRARY tie-breaking. Production
+implementations may:
+  - Tag the bp with a list of equally-good predecessors -> find ALL paths
+  - Add tiny perturbation noise to break ties stochastically
+  - Use lexicographic ordering on state index
+
+Implication: when many paths tie, "the Viterbi path" is not unique;
+report the count of optimal paths or fall back to forward-backward
+to surface the uncertainty.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Viterbi commits to ONE path (joint MAP). When the   │
+│ posterior is multimodal or has ties, that single    │
+│ choice can be misleading. Use forward-backward for  │
+│ marginal MAP or sampling for distributional output. │
+└─────────────────────────────────────────────────────┘
+
+### Comparison Table: Viterbi vs Forward-Backward
+
+```
+┌──────────────────┬────────────────────┬────────────────────┐
+│ ASPECT           │ VITERBI            │ FORWARD-BACKWARD   │
+├──────────────────┼────────────────────┼────────────────────┤
+│ Aggregation      │ MAX                │ SUM                │
+│ Output           │ Single best path   │ Marginal posterior │
+│                  │ (joint MAP)        │ gamma[s][t]        │
+│ Question         │ "What sequence?"   │ "P(state_t = s)?"  │
+│ Time             │ O(S^2 * T)         │ O(S^2 * T)         │
+│ Space            │ O(S * T) + bp      │ O(S * T)           │
+│ Backpointers     │ Required           │ Not required       │
+│ Future info used │ NO (at decision)   │ YES (smoothing)    │
+│ Underflow?       │ Yes -> log domain  │ Yes -> normalize   │
+│ Ties             │ Arbitrary winner   │ Spread mass evenly │
+│ Use case         │ Hard classification│ Uncertainty est.,  │
+│                  │ POS tagging,       │ Baum-Welch (EM),   │
+│                  │ speech decoding    │ smoothed inference │
+└──────────────────┴────────────────────┴────────────────────┘
+```
 
 ### Example 2: Transitioning Activity
 

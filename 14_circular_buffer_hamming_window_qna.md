@@ -42,6 +42,53 @@ You are implementing a **sensor data windowing function** for a pedometer algori
 
 ## 2. Understanding the Problem
 
+### 2.0 Big-Picture Flow
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  CIRCULAR BUFFER + SYMMETRIC HAMMING WINDOW PIPELINE            │
+└─────────────────────────────────────────────────────────────────┘
+
+  ┌──────────────┐
+  │ accel sample │  every 10 ms (100 Hz)
+  │ stream       │
+  └──────┬───────┘
+         │
+         ▼
+  ┌──────────────────────────────────────┐
+  │ circular_buf.push(sample)            │
+  │   data[head] = sample                │
+  │   head = (head + 1) & MASK   (O(1))  │
+  └──────┬───────────────────────────────┘
+         │
+         ▼  every N/4 samples (75% overlap)
+  ┌──────────────────────────────────────────────┐
+  │ for i = 0 .. N-1:                            │
+  │   buf_idx   = (head + i) & MASK              │
+  │   coeff_idx = (i < N/2) ? i : (N-1-i)        │
+  │   out[i] = (buf[buf_idx] * coeff[coeff_idx]) │
+  │            >> 16    (Q0.16 fixed-point)      │
+  └──────┬───────────────────────────────────────┘
+         │
+         ▼
+  ┌──────────────────────┐
+  │ FFT(out[N])          │
+  └──────┬───────────────┘
+         │
+         ▼
+  ┌──────────────────────┐
+  │ Step detection at    │  peak around 1.5-3 Hz
+  │ dominant frequency   │
+  └──────────────────────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The Hamming window is symmetric: w[i] == w[N-1-i].  │
+│ Storing only N/2 coefficients halves coefficient    │
+│ memory at zero accuracy cost.                       │
+└─────────────────────────────────────────────────────┘
+
 ### 2.1 Why a Circular Buffer?
 
 A **circular buffer** (also called ring buffer) stores a fixed-size stream of data where old samples are overwritten as new ones arrive, without any memory movement:
@@ -184,6 +231,95 @@ Pre-scaled integer coefficients (avoids float on DSP):
 ---
 
 ## 3. Visual Walkthrough
+
+### State-Evolution: Circular Buffer Head Pointer + Coefficient Lookup
+
+```
+N=8 buffer evolving as samples arrive:
+
+INITIAL: data=[0,0,0,0,0,0,0,0]  head=0
+push(10): data=[10, 0, 0, 0, 0, 0, 0, 0]  head=1
+push(20): data=[10,20, 0, 0, 0, 0, 0, 0]  head=2
+push(30): data=[10,20,30, 0, 0, 0, 0, 0]  head=3
+push(40): data=[10,20,30,40, 0, 0, 0, 0]  head=4
+push(50): data=[10,20,30,40,50, 0, 0, 0]  head=5
+push(60): data=[10,20,30,40,50,60, 0, 0]  head=6
+push(70): data=[10,20,30,40,50,60,70, 0]  head=7
+push(80): data=[10,20,30,40,50,60,70,80]  head=0  ◀ wrap!
+push(90): data=[90,20,30,40,50,60,70,80]  head=1
+                ▲
+                head=1 means buf[1]=20 is OLDEST
+                logical[0..7] = 20,30,40,50,60,70,80,90
+
+Hamming Coefficient Lookup Map (coeff_idx = i<N/2 ? i : N-1-i):
+
+  ┌──────────────────────────────────────────────────────────┐
+  │  i:           0   1   2   3   4   5   6   7              │
+  │               ↓   ↓   ↓   ↓   ↓   ↓   ↓   ↓              │
+  │  coeff_idx:   0   1   2   3   3   2   1   0              │
+  │                                ▲                          │
+  │                          symmetry axis (between 3 and 4)  │
+  │                                                           │
+  │  coeff[0..3]: c0  c1  c2  c3  ◀── only 4 stored!          │
+  │                                                           │
+  │  Effective:   c0  c1  c2  c3  c3  c2  c1  c0              │
+  │               └────────────┘  └────────────┘              │
+  │                left half       mirrored right half         │
+  └──────────────────────────────────────────────────────────┘
+```
+
+### Step-by-Step Trace Table (head=3, N=8)
+
+```
+┌────┬─────────────────────┬──────────┬──────────────────┐
+│ i  │ buf_idx=(head+i)&7  │ coeff_idx│ out[i]            │
+├────┼─────────────────────┼──────────┼──────────────────┤
+│ 0  │ (3+0)&7 = 3         │ 0        │ buf[3]*coeff[0]  │
+│ 1  │ (3+1)&7 = 4         │ 1        │ buf[4]*coeff[1]  │
+│ 2  │ (3+2)&7 = 5         │ 2        │ buf[5]*coeff[2]  │
+│ 3  │ (3+3)&7 = 6         │ 3        │ buf[6]*coeff[3]  │
+│ 4  │ (3+4)&7 = 7         │ 3 (mir.) │ buf[7]*coeff[3]  │
+│ 5  │ (3+5)&7 = 0  ◀ wrap │ 2 (mir.) │ buf[0]*coeff[2]  │
+│ 6  │ (3+6)&7 = 1  ◀ wrap │ 1 (mir.) │ buf[1]*coeff[1]  │
+│ 7  │ (3+7)&7 = 2  ◀ wrap │ 0 (mir.) │ buf[2]*coeff[0]  │
+└────┴─────────────────────┴──────────┴──────────────────┘
+
+Note: from i=4 onwards, coeff_idx mirrors back down (3,2,1,0).
+```
+
+### Sequence Diagram: Streaming Sample → Window → FFT Pipeline
+
+```
+Time ──────────────────────────────────────────────────────▶
+
+Sample stream:  s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 ...
+                ↓  ↓  ↓  ↓  ↓  ↓  ↓  ↓  ↓  ↓   ↓   ↓
+Push events:    p  p  p  p  p  p  p  p  p  p   p   p
+                                   │              │
+                                   ▼              ▼
+Window apply:                   [0..7]       [4..11]
+                                  N=8         (overlap)
+                                   │              │
+                                   ▼              ▼
+                                 ┌────┐        ┌────┐
+                                 │FFT │        │FFT │
+                                 └─┬──┘        └─┬──┘
+                                   │             │
+                                   ▼             ▼
+                                  spectrum      spectrum
+                                  bin[k]         bin[k]
+                                   │             │
+                                   ▼             ▼
+                            ┌──────────────────────────┐
+                            │ Step detector            │
+                            │  peak in 1.5-3.0 Hz bin? │
+                            └──────────────────────────┘
+
+Hop size = N/4 = 2 (75% overlap is common in audio/sensor DSP)
+Window 1: samples [s0..s7]
+Window 2: samples [s2..s9]   (75% overlap)
+Window 3: samples [s4..s11]
+```
 
 ### Circular Buffer Ring Diagram (N=8, head=3)
 
@@ -667,6 +803,111 @@ if __name__ == "__main__":
 ---
 
 ## 6. Dry Run with Multiple Examples
+
+### Mini-Example: N=4 (Smallest Symmetric Case)
+
+```
+N=4, only N/2=2 coefficients stored.
+coeff = [c0, c1] where:
+  c0 = w[0] = 0.54 - 0.46*cos(0)        = 0.08 → 5243 (×65536)
+  c1 = w[1] = 0.54 - 0.46*cos(2π/3)     = 0.77 → 50463
+
+Effective full window:
+  i:     0   1   2   3
+  cidx:  0   1   1   0       (1<2: cidx=i, 2≥2: cidx=N-1-i=3-i)
+  w:    c0   c1  c1  c0      (perfect mirror)
+
+Apply with buf=[100, 200, 300, 400], head=0:
+  i=0: buf[0]*c0/65536 = 100 *  5243 / 65536 = 8.0
+  i=1: buf[1]*c1/65536 = 200 * 50463 / 65536 = 153.9
+  i=2: buf[2]*c1/65536 = 300 * 50463 / 65536 = 230.9
+  i=3: buf[3]*c0/65536 = 400 *  5243 / 65536 = 32.0
+
+Output (asymmetric due to ramp signal × symmetric window):
+  out = [8, 154, 231, 32]
+        ▲              ▲
+       low           low (window taper at edges)
+              ▲   ▲
+              peak in middle
+```
+
+### Edge Case: head=0 vs head=N-1 vs Buffer-Wrap Boundary
+
+```
+EDGE A - head=0 (no wrap, identity case):
+  buf_idx = (0 + i) & MASK = i for all i in [0..N-1]
+  Logical order = physical order. Simplest case.
+
+EDGE B - head=N-1 (wrap on second access):
+  N=8, head=7
+  i=0 → buf[7]                     (last physical)
+  i=1 → buf[(7+1)&7] = buf[0]      (wrap immediately)
+  i=2 → buf[1]
+  ...
+  i=7 → buf[6]
+  Logical order traverses physical [7,0,1,2,3,4,5,6].
+
+EDGE C - Empty/uninitialized buffer:
+  data=[0,0,0,0,0,0,0,0], head=0
+  All samples are zero → all out[i] = 0
+  Window applied to zeros = zeros. No DC bias added by window.
+
+EDGE D - Saturation: largest sample × largest coeff:
+  buf[i] = INT32_MAX = 2^31 - 1
+  coeff  = 65536      (= 2^16, peak Hamming)
+  product = (2^31-1) * 2^16 ≈ 2^47    (fits in int64_t)
+  >> 16 → ≈ 2^31 - 1   ✓ no overflow when intermediate is int64_t
+  ✗ OVERFLOW if you forget the int64_t cast!
+
+EDGE E - N not power of 2 (NOT supported by mask trick):
+  If N=10, MASK=9 (binary 1001) does NOT compute correct mod
+  (e.g., 12 & 9 = 8, but 12 % 10 = 2). Must use real % operator
+  or restrict N to powers of 2.
+
+EDGE F - Single sample (N=1):
+  Hamming requires at least 2 points to taper.
+  N=1 is degenerate: w[0] = 0.54 - 0.46*cos(0) = 0.08 (a constant).
+  Real DSP code rejects N<4.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Power-of-2 N enables `& (N-1)` to replace `% N`,    │
+│ saving the costly modulo on every sample access.    │
+└─────────────────────────────────────────────────────┘
+
+### Tradeoff Comparison: Circular Buffer Variants
+
+```
+┌──────────────────┬───────────┬──────────┬────────────┬────────────┐
+│ Variant          │ Index op  │ Code     │ N restrict │ Best for   │
+├──────────────────┼───────────┼──────────┼────────────┼────────────┤
+│ Plain modulo     │ (h+i) % N │ Simple   │ Any N      │ Reference  │
+│                  │           │          │            │ correctness│
+│                  │ ~10 cyc   │          │            │ tests      │
+├──────────────────┼───────────┼──────────┼────────────┼────────────┤
+│ Power-of-2 mask  │ (h+i)&MSK │ Slightly │ N = 2^k    │ DSP / RT   │
+│ MSK = N-1        │ 1 cycle   │ harder   │            │ embedded   │
+│                  │           │ to read  │            │ (this Q&A) │
+├──────────────────┼───────────┼──────────┼────────────┼────────────┤
+│ Branchless wrap  │ idx -= N  │ Compact  │ Any N      │ Stencil    │
+│ if (idx>=N)      │ if (idx>=N│          │            │ codes; if  │
+│                  │  idx -= N)│          │            │ branch is  │
+│                  │ 1-2 cyc   │          │            │ predictable│
+├──────────────────┼───────────┼──────────┼────────────┼────────────┤
+│ 2x physical buf  │ no wrap!  │ Simplest │ Any N,     │ FFT input  │
+│ (mirror-write)   │ direct    │          │ 2x memory  │ buffers    │
+│                  │ access    │          │            │            │
+├──────────────────┼───────────┼──────────┼────────────┼────────────┤
+│ DMA scatter      │ HW driven │ Hardware │ Architect. │ High-rate  │
+│ list             │           │ specific │ specific   │ audio I/O  │
+└──────────────────┴───────────┴──────────┴────────────┴────────────┘
+
+For the pedometer (N=64, fixed): Power-of-2 mask wins:
+  - 1-cycle index calc on Hexagon DSP
+  - 0% branch mispredict
+  - Coeff index needs branch (i < N/2) but predictable
+```
 
 ### Example 1 (Full): N=8, head=3, buf=[1,2,3,4,5,6,7,8]
 

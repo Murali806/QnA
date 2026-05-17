@@ -74,6 +74,79 @@ Two core operations:
 
 ---
 
+### Big-Picture Flow — Huffman Build End-to-End
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│                  HUFFMAN TREE BUILD — TOP-LEVEL FLOW                   │
+└────────────────────────────────────────────────────────────────────────┘
+
+   ┌──────────────────────────┐
+   │ INPUT:                   │
+   │ freq[symbol] for         │
+   │ each symbol in alphabet  │
+   └────────────┬─────────────┘
+                │
+                ▼
+   ┌──────────────────────────┐
+   │ PHASE 1: Build min-heap  │
+   │ ─ insert each non-zero   │
+   │   freq symbol            │
+   │ ─ heapify bottom-up      │
+   │   (pqdownheap from n/2)  │
+   │ heap[1] = global min     │
+   └────────────┬─────────────┘
+                │
+                ▼
+   ┌──────────────────────────┐  ◀──── repeat (n−1) times
+   │ PHASE 2: Merge loop      │
+   │  m1 = extract_min()      │
+   │  m2 = extract_min()      │
+   │  internal = m1+m2        │
+   │  insert internal         │
+   └────────────┬─────────────┘
+                │  heap_size == 1
+                ▼
+   ┌──────────────────────────┐
+   │ heap[1] = ROOT           │
+   │ tree complete            │
+   └────────────┬─────────────┘
+                │
+                ▼
+   ┌──────────────────────────┐
+   │ PHASE 3: DFS for codes   │
+   │ left edge → '0' bit      │
+   │ right edge → '1' bit     │
+   │ depth = bit_len[symbol]  │
+   └────────────┬─────────────┘
+                │
+                ▼
+   ┌──────────────────────────┐
+   │ PHASE 4 (DEFLATE only):  │
+   │ if any bit_len > 15:     │
+   │   redistribute via       │
+   │   Package-Merge          │
+   └────────────┬─────────────┘
+                │
+                ▼
+   ┌──────────────────────────┐
+   │ OUTPUT: bit_len[i]       │
+   │ → canonical code derived │
+   │   from lengths only      │
+   └──────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Greedy works because two least-frequent symbols     │
+│ must be siblings at maximum depth in any optimal    │
+│ prefix code (exchange argument). Merge them first.  │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
 ## 3. Visual Walkthrough — pqdownheap
 
 `pqdownheap` is the key internal function in zlib. It takes a node at position `k` and sifts it downward until the heap property is restored.
@@ -175,6 +248,122 @@ pqdownheap(heap, heap_size, k):
         k = j
         j = 2*k
     heap[k] = v                    // place v in final position
+```
+
+---
+
+### State-Evolution: Min-Heap Across 4 Extract+Combine Operations
+
+Frequencies: A=5, B=2, C=1, D=3, E=8 (5 leaves → 4 merges to root).
+
+Show the heap array (1-indexed) BEFORE and AFTER each merge step.
+
+```
+                                        TREE-VIEW (above)
+                                        HEAP-ARRAY (below)
+
+──────────────────────────────────────────────────────────────────────────
+INITIAL HEAP after heapify of {A=5, B=2, C=1, D=3, E=8}
+──────────────────────────────────────────────────────────────────────────
+            C(1)
+           /    \
+        D(3)    B(2)        ◀── note: B<D but both kids of C, OK heap
+       /   \
+      E(8) A(5)
+
+heap[]: [_, C(1), D(3), B(2), E(8), A(5)]            heap_size=5
+
+──────────────────────────────────────────────────────────────────────────
+STEP 1:  extract_min C(1), extract_min B(2) → make CB(3), reinsert
+──────────────────────────────────────────────────────────────────────────
+After extract C(1): move A(5) to root, sift down:
+    [_, D(3), A(5), B(2), E(8)]    size=4
+    A(5)>min(child) → swap with B(2):
+    [_, D(3), A(5), B(2), E(8)] → swap pos 1↔3 not needed; recompute
+    Actually: sift(A(5) at 1): kids D(3), B(2) → min B(2) at 3
+    swap → [_, B(2), A(5), D(3), E(8)]; then at pos 3 no kids → stop
+
+After extract B(2): move E(8) to root, sift down:
+    [_, A(5), D(3), E(8)]   wait — kids of pos 1 are A(5) and D(3)
+    sift(E(8) at 1): min child A(5) at 2 → swap:
+    [_, A(5), E(8), D(3)]   size=3
+
+Insert CB(3): append → [_, A(5), E(8), D(3), CB(3)]  size=4
+sift up from 4: parent E(8)>CB(3) → swap → [_, A(5), CB(3), D(3), E(8)]
+                parent A(5)>CB(3)? 5>3 → swap → [_, CB(3), A(5), D(3), E(8)]
+                                                          ▲
+                                                       new root
+
+heap after STEP 1:  [_, CB(3), A(5), D(3), E(8)]      heap_size=4
+
+         CB(3)
+        /     \
+      A(5)    D(3)
+      /
+   E(8)
+
+──────────────────────────────────────────────────────────────────────────
+STEP 2:  extract_min CB(3), extract_min D(3) → make CBD(6), reinsert
+──────────────────────────────────────────────────────────────────────────
+After extract CB(3): [_, E(8), A(5), D(3)] → sift(E(8)): min(A,D)=D(3) → swap
+                     → [_, D(3), A(5), E(8)]   size=3
+After extract D(3): [_, E(8), A(5)] → sift(E(8)): kids A(5) → swap
+                     → [_, A(5), E(8)]   size=2
+
+Insert CBD(6): append → [_, A(5), E(8), CBD(6)] size=3
+sift up: parent at 1 = A(5) ≤ CBD(6) → no swap
+
+heap after STEP 2:  [_, A(5), E(8), CBD(6)]    heap_size=3
+
+       A(5)
+       /  \
+    E(8)  CBD(6)
+
+──────────────────────────────────────────────────────────────────────────
+STEP 3:  extract_min A(5), extract_min CBD(6) → make ACBD(11), reinsert
+──────────────────────────────────────────────────────────────────────────
+After extract A(5): [_, CBD(6), E(8)]  size=2
+After extract CBD(6): [_, E(8)]       size=1
+
+Insert ACBD(11): append → [_, E(8), ACBD(11)]    size=2
+sift up: parent E(8) ≤ ACBD(11) → no swap
+
+heap after STEP 3:  [_, E(8), ACBD(11)]    heap_size=2
+
+──────────────────────────────────────────────────────────────────────────
+STEP 4:  extract_min E(8), extract_min ACBD(11) → ROOT EACBD(19)
+──────────────────────────────────────────────────────────────────────────
+heap empty.  TREE COMPLETE — root has freq 19 = sum of all input freqs.
+
+Final tree:
+                  EACBD(19)
+                 /         \
+              E(8)         ACBD(11)
+                          /        \
+                       A(5)        CBD(6)
+                                   /    \
+                                D(3)    CB(3)
+                                        /    \
+                                     C(1)    B(2)
+```
+
+### Step-by-Step Trace Table — Heap State Across 4 Merges
+
+| Step | Extracted m1 | Extracted m2 | Merged node f | Heap after insert (1-indexed)         | heap_size |
+|------|--------------|--------------|---------------|----------------------------------------|-----------|
+| init | —            | —            | —             | `[_, C(1), D(3), B(2), E(8), A(5)]`    | 5         |
+|  1   | C(1)         | B(2)         | CB(3)         | `[_, CB(3), A(5), D(3), E(8)]`         | 4         |
+|  2   | CB(3)        | D(3)         | CBD(6)        | `[_, A(5), E(8), CBD(6)]`              | 3         |
+|  3   | A(5)         | CBD(6)       | ACBD(11)      | `[_, E(8), ACBD(11)]`                  | 2         |
+|  4   | E(8)         | ACBD(11)     | EACBD(19)=ROOT| `[_]`                                  | 0 (done)  |
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Each merge replaces 2 heap entries with 1, so the   │
+│ heap shrinks by exactly 1 per round. n leaves →     │
+│ n-1 merges → exactly n-1 internal nodes and 1 root. │
+└─────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -849,6 +1038,57 @@ Shannon entropy  = 2.235 bits/symbol (Huffman achieves near-optimal)
 
 ---
 
+### Mini-Example — Three-Symbol Worst Case
+
+```
+Input: X=1, Y=1, Z=2
+
+Initial heap:  [_, X(1), Y(1), Z(2)]    (1-indexed)
+
+         X(1)
+        /    \
+      Y(1)   Z(2)
+
+Step 1: extract X(1), extract Y(1) → merge XY(2)
+  After 2 extracts: heap=[_, Z(2)]
+  Insert XY(2): heap=[_, Z(2), XY(2)]
+  Sift up: parent Z(2) ≤ XY(2) → no swap
+  heap=[_, Z(2), XY(2)]   size=2
+
+         Z(2)
+        /
+     XY(2)
+
+Step 2: extract Z(2), extract XY(2) → ROOT ZXY(4)
+  heap empty.  Tree complete.
+
+Final tree:
+            ZXY(4)
+           /     \
+        Z(2)    XY(2)
+                /   \
+             X(1)   Y(1)
+
+Codes:  Z='0' (1 bit), X='10' (2 bits), Y='11' (2 bits)
+Total bits = 2*1 + 1*2 + 1*2 = 6 bits
+
+Notice: with only 3 symbols, the tree is unavoidably unbalanced —
+two of them MUST share the deepest level. This is the "two-leaf
+exchange" intuition behind the optimality proof.
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Tie-breaking matters for reproducibility. zlib uses │
+│ secondary ordering on heap depth/symbol id; without │
+│ it, two encoders may produce different (equally     │
+│ optimal) trees that won't decode each other.        │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
 ## 7. pqdownheap — Detailed Example on Specific Array
 
 ```
@@ -1002,6 +1242,65 @@ This ensures the Kraft inequality Sum(2^{-len_i}) <= 1 still holds, preserving d
 ---
 
 ## 10. Follow-up / Optimization
+
+### Comparison: Huffman vs Arithmetic vs ANS Coding vs Range Coding
+
+| Property                  | Huffman           | Arithmetic Coding  | ANS (FSE/tANS)     | Range Coding        |
+|---------------------------|-------------------|---------------------|---------------------|---------------------|
+| Bits per symbol           | ⌈-log₂(p)⌉ (integer) | -log₂(p) (fractional) | -log₂(p) (fractional) | -log₂(p)           |
+| Compression ratio         | suboptimal (rounding) | optimal             | optimal (~Shannon)  | optimal             |
+| Encoder speed             | very fast (table lookup) | slow (multiply+divide) | very fast (table)   | slow                |
+| Decoder speed             | very fast         | slow                | very fast (LUT)     | medium              |
+| Adaptability              | static / rebuilt block | streaming model    | streaming           | streaming           |
+| Patent landscape          | free              | historically encumbered | free               | free                |
+| Use cases                 | DEFLATE, JPEG, MP3 | JBIG, CABAC (H.264) | Zstd, LZFSE, JPEG-XL | bzip2 (final stage) |
+| Granularity               | per-symbol bits   | bit-level           | tabled state machine | byte-level          |
+| Hardware acceleration     | trivial (LUT)     | hard (long mults)   | LUT-friendly        | medium              |
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Huffman's "integer bits" rounding costs ≤ 1 bit per │
+│ symbol — negligible for skewed distributions but    │
+│ painful for near-uniform ones (e.g., encrypted      │
+│ data, where arithmetic/ANS pull ahead).             │
+└─────────────────────────────────────────────────────┘
+```
+
+### Edge Case: Single-Symbol Alphabet
+
+```
+Suppose freq = {A: 100} — only one distinct symbol.
+
+Naive Huffman:
+  Heap has 1 node from start: [_, A(100)]
+  while heap_size > 1: ← loop never executes
+  Tree = single leaf A.
+  bit_len[A] = 0  ← encoding A takes ZERO bits!
+
+Problem: a 0-bit code is meaningless — decoder cannot distinguish
+the start/end of A's code. Encoded message has 0 bytes regardless of length.
+
+DEFLATE workaround (zlib trees.c):
+  if (heap_len < 2) {
+      while (heap_len < 2) {
+          int new = s->heap[++s->heap_len] = (max_code < 2 ? ++max_code : 0);
+          tree[new].Freq = 1;
+      }
+  }
+  → injects a SECOND dummy symbol with freq=1 to force a 2-leaf tree:
+        ROOT
+       /    \
+    A(100) dummy(1)
+  Now bit_len[A]=1, bit_len[dummy]=1. Encoded message uses 1 bit per A.
+
+Edge case: zero-frequency symbols
+  Symbols with freq=0 are NEVER inserted into the heap (Phase 1 check).
+  Their bit_len[] stays at 0 → not encoded at all.
+  But the LENGTH ALPHABET still needs to know the bit-length is 0,
+  which is itself Huffman-encoded — DEFLATE represents this as
+  the "code-length 0" symbol in the run-length-encoded length list.
+```
 
 ### Q: Can we do better than O(n log n)?
 

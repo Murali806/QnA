@@ -30,6 +30,40 @@ list_for_each(head, fn)    → iterate all items, skipping the sentinel head
 
 ## 2. Understanding the Problem
 
+### Big-Picture Flow
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│           INTRUSIVE LIST BIG-PICTURE FLOW                    │
+├──────────────────────────────────────────────────────────────┤
+│                                                              │
+│   user struct (e.g., sensor_t)                               │
+│   ┌────────────────────────────┐                             │
+│   │ id, value, ..., link{n,p}  │                             │
+│   └────────────┬───────────────┘                             │
+│                │ &item->link                                 │
+│                ▼                                             │
+│         list_add_tail(&head, &item->link)                    │
+│                │ 4 pointer writes                            │
+│                ▼                                             │
+│   HEAD ←→ A.link ←→ B.link ←→ C.link ←→ (wrap to HEAD)       │
+│                                                              │
+│   Walk:                                                      │
+│     for cur = HEAD.next; cur != HEAD; cur = cur.next:        │
+│        item = container_of(cur, sensor_t, link)              │
+│        process(item)                                         │
+│                                                              │
+│   container_of(ptr,T,m) = (T*)((char*)ptr - offsetof(T,m))   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The link node lives INSIDE the user struct, so      │
+│ insert/remove never allocate, and a single ptr      │
+│ subtraction (container_of) recovers the owner.      │
+└─────────────────────────────────────────────────────┘
+
 ### Conventional vs. Intrusive List
 
 **Conventional (non-intrusive):**
@@ -220,6 +254,191 @@ The `offsetof` is evaluated at **compile time** (it is a constant), so this is a
 ---
 
 ## 5. Approach and Algorithm
+
+### Pointer-Math Diagram for `container_of`
+
+```
+struct sensor_t {
+   int    id;       offset 0
+   float  value;    offset 4
+   list_t link;     offset 8       <-- member we have a pointer to
+   int    flags;    offset 24
+};                                  total size 32
+
+Memory at base 0x2000:
+
+  +0x00 ┌────────────────┐
+  0x2000│ id             │ 4 bytes
+  0x2004│ value          │ 4 bytes
+        ├────────────────┤
+  0x2008│ link.next      │ 8 bytes  ◀── caller has list_t* lp = 0x2008
+  0x2010│ link.prev      │ 8 bytes
+        ├────────────────┤
+  0x2018│ flags          │ 4 bytes
+        └────────────────┘
+        offsetof(sensor_t, link) = 8
+
+  container_of(lp, sensor_t, link):
+      = (sensor_t*)((char*)lp - offsetof(sensor_t, link))
+      = (sensor_t*)((char*)0x2008 - 8)
+      = (sensor_t*)0x2000   ──── base of struct  ✓
+
+ASCII view of the subtract:
+
+   bytes:    [id|val|next|prev|flg]
+                       ▲
+                       │ lp points here
+             ◀── -8 ──┤
+             ▲
+             │ recovered struct base
+```
+
+### State Evolution: list_add and list_remove Pointer Changes
+
+```
+list_add_tail(HEAD, A) starting from HEAD ←→ HEAD:
+
+  step 1: A.next  = HEAD              [A.n=H]
+  step 2: A.prev  = HEAD.prev (=HEAD) [A.p=H]
+  step 3: HEAD.prev.next = A          (HEAD.next = A)
+  step 4: HEAD.prev = A
+
+Before:                       After:
+  HEAD ⇄ HEAD                   ┌──────┐    ┌──────┐
+  next: H, prev: H              │ HEAD │⇄⇄⇄│  A   │
+                                │ n→A  │    │ n→H  │
+                                │ p→A  │    │ p→H  │
+                                └──────┘    └──────┘
+
+list_add_tail(HEAD, B) when HEAD ←→ A:
+  B.next = HEAD; B.prev = A;  A.next = B;  HEAD.prev = B
+
+   ┌──────┐    ┌──────┐    ┌──────┐
+   │ HEAD │⇄⇄⇄│  A   │⇄⇄⇄│  B   │
+   │ n→A  │    │ n→B  │    │ n→H  │
+   │ p→B  │    │ p→H  │    │ p→A  │
+   └──────┘    └──────┘    └──────┘
+
+list_remove(A) when HEAD ←→ A ←→ B:
+  A.prev.next = A.next   (HEAD.next = B)
+  A.next.prev = A.prev   (B.prev = HEAD)
+  A.next = A; A.prev = A (detached)
+
+   ┌──────┐    ┌──────┐         ┌──────┐
+   │ HEAD │⇄⇄⇄│  B   │         │  A   │  (isolated)
+   │ n→B  │    │ n→H  │         │ n→A  │
+   │ p→B  │    │ p→H  │         │ p→A  │
+   └──────┘    └──────┘         └──────┘
+```
+
+### Trace Table: list_for_each_entry Walk
+
+```
+List: HEAD ←→ C.link ←→ B.link ←→ HEAD     (sentinel circular)
+
+| iter | cur          | cur != head ? | container_of -> | action       |
+|------|--------------|---------------|------------------|--------------|
+| 0    | HEAD.next=&C | true          | C (sensor_t*)    | print C      |
+| 1    | C.next=&B    | true          | B (sensor_t*)    | print B      |
+| 2    | B.next=HEAD  | false         | -                | exit loop    |
+```
+
+### Sequence/Timeline: Walking the List with list_for_each_entry
+
+```
+Macro expansion (Linux-style):
+
+  #define list_for_each_entry(pos, head, member)                  \
+      for (pos = container_of((head)->next, typeof(*pos), member);\
+           &pos->member != (head);                                \
+           pos = container_of(pos->member.next,                   \
+                              typeof(*pos), member))
+
+Timeline (3 nodes A,B,C):
+
+  start ─▶ pos = container_of(HEAD.next=&A.link, sensor_t, link) = A
+         │
+         ▼
+  iter1   process A;  pos = container_of(A.link.next=&B.link, ...) = B
+         │
+         ▼
+  iter2   process B;  pos = container_of(B.link.next=&C.link, ...) = C
+         │
+         ▼
+  iter3   process C;  pos.link.next = HEAD  -> &pos->member == head
+         │
+         ▼
+  end
+```
+
+### Mini-Example: Two-List Membership
+
+```
+struct buf {
+    int id;
+    list_t free_link;        // member of a free pool list
+    list_t pending_link;     // member of an in-flight list
+};
+
+Two distinct heads:
+  free_pool:  HEAD_F ←→ buf42.free_link  ←→ buf17.free_link
+  pending  :  HEAD_P ←→ buf17.pending_link
+
+buf17 is in BOTH lists at once (different link members).
+
+Move buf17 from free_pool to pending:
+  list_remove(&buf17.free_link)
+  list_add_tail(&HEAD_P, &buf17.pending_link)
+  // each operation touches only that link member; the other is unaffected.
+```
+
+### Edge Case: Removing the Only Element
+
+```
+Before (list of 1):
+  HEAD ←→ A ←→ HEAD       (circular: HEAD.next=A, A.next=HEAD)
+
+list_remove(A):
+  A.prev.next = A.next    -> HEAD.next = HEAD
+  A.next.prev = A.prev    -> HEAD.prev = HEAD
+  A.next = A;  A.prev = A (A detached, self-loop)
+
+After:
+  HEAD: next=HEAD, prev=HEAD     (sentinel preserved, list_is_empty=true)
+  A   : next=A,    prev=A        (safe state; can be re-added safely)
+
+  No NULL checks. No special-cases. Identical pointer ops as
+  removing a middle element.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Circular sentinel + self-detached state means       │
+│ insert/remove are branchless; the empty list has    │
+│ no NULLs, so the same 4-pointer code handles all    │
+│ cases (head, middle, tail, only element).           │
+└─────────────────────────────────────────────────────┘
+
+### Comparison Table: Intrusive vs Separate-Allocation
+
+```
+| Aspect             | Intrusive (list.h)  | Separate (std::list)    |
+|--------------------|---------------------|-------------------------|
+| Allocations/node   | 0 (embedded)        | 2 (data + node)         |
+| Cache behaviour    | data co-located     | extra pointer chase     |
+| Multi-list member  | yes (multi-link)    | no (one node = one list)|
+| Genericity         | macro / void*       | templated, type-safe    |
+| Size overhead      | 16 bytes per struct | 16-24 bytes node + ptr  |
+| IRQ-safe insert    | yes (no malloc)     | no (allocates)          |
+| Used by            | Linux, mhi, BSDs    | C++ apps, Qt            |
+```
+
+Tradeoffs:
+- Intrusive: zero-allocation, IRQ-safe, multi-list; needs container_of
+- Separate: type safety, generic interface; cannot embed in two lists
+- Performance: intrusive wins on cache + on small-element workloads
+
+## 5. Approach and Algorithm (continued)
 
 ### Core Primitive: `_list_insert(prev_node, next_node, new_node)`
 

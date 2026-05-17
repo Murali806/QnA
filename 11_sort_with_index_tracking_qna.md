@@ -36,6 +36,55 @@ Interpretation: the element originally at index 2 (count=4.8) is now rank 0.
 
 ## 2. Understanding the Problem
 
+### 2.0 Big-Picture Flow
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│  SORT-WITH-INDEX-TRACKING - END-TO-END PIPELINE                  │
+└──────────────────────────────────────────────────────────────────┘
+
+   ┌─────────────┐
+   │ counts[N]   │   raw visit counts per cluster (unsorted)
+   │ idx[N]=i    │   companion array, identity permutation
+   └──────┬──────┘
+          │
+          ▼
+   ┌──────────────────────┐
+   │ INIT idx[i] = i      │   establish identity mapping
+   └──────┬───────────────┘
+          │
+          ▼
+   ┌──────────────────────────────────────────────────┐
+   │ BUBBLE PASS k = 0..N-2                           │
+   │ ┌──────────────────────────────────────────┐     │
+   │ │ for j = 0..N-2-k:                        │     │
+   │ │   if counts[j] < counts[j+1]:            │     │
+   │ │     swap(counts[j], counts[j+1])  ◀──┐   │     │
+   │ │     swap(idx[j],    idx[j+1])     ◀──┤   │     │
+   │ │                       (PAIRED SWAP)──┘   │     │
+   │ └──────────────────────────────────────────┘     │
+   └──────┬───────────────────────────────────────────┘
+          │
+          ▼
+   ┌──────────────────────┐      ┌────────────────────────┐
+   │ counts sorted desc   │      │ idx is the permutation │
+   │ idx[k] = orig index  │ ───▶ │ used to reorder         │
+   │       of rank-k elt  │      │ companion data         │
+   └──────────────────────┘      └────────┬───────────────┘
+                                          │
+                                          ▼
+                              ┌──────────────────────────┐
+                              │ output[k] = data[idx[k]] │
+                              │ (single permutation pass)│
+                              └──────────────────────────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Every swap MUST be paired - sort the index array    │
+│ as a side-effect of sorting the data array.         │
+└─────────────────────────────────────────────────────┘
+
 ### 2a. Why track original indices?
 
 Sorting a single array is trivial. The challenge here is maintaining a **correspondence** between multiple parallel arrays. In the behavioral geofence context:
@@ -99,7 +148,53 @@ Step: counts[1] < counts[2], so SWAP both arrays:
 
 ## 3. Visual Walkthrough
 
-### Full Bubble Sort — Descending, 4 Elements
+### State-Evolution: data[] and idx[] Across 4 Swap Operations
+
+```
+Tracking arrays through every swap during a descending bubble sort.
+Initial: counts=[3.5, 1.2, 4.8, 2.0], idx=[0, 1, 2, 3]
+
+┌─────────┬─────────────────────────┬─────────────────────────┐
+│ Swap #  │ counts[]                │ idx[]                   │
+├─────────┼─────────────────────────┼─────────────────────────┤
+│ START   │ [3.5][1.2][4.8][2.0]    │ [ 0 ][ 1 ][ 2 ][ 3 ]    │
+│         │       ▶j=1  ▶j+1=2      │                         │
+│ Swap 1  │ counts[1]<counts[2]:    │ swap idx[1]<->idx[2]    │
+│ (j=1,2) │ swap 1.2<->4.8          │                         │
+│         │ [3.5][4.8][1.2][2.0] ✓  │ [ 0 ][ 2 ][ 1 ][ 3 ] ✓  │
+├─────────┼─────────────────────────┼─────────────────────────┤
+│         │            ▶j=2  ▶j+1=3 │                         │
+│ Swap 2  │ counts[2]<counts[3]:    │ swap idx[2]<->idx[3]    │
+│ (j=2,3) │ swap 1.2<->2.0          │                         │
+│         │ [3.5][4.8][2.0][1.2] ✓  │ [ 0 ][ 2 ][ 3 ][ 1 ] ✓  │
+├─────────┼─────────────────────────┼─────────────────────────┤
+│         │  ▶j=0  ▶j+1=1           │                         │
+│ Swap 3  │ counts[0]<counts[1]:    │ swap idx[0]<->idx[1]    │
+│ (j=0,1) │ swap 3.5<->4.8          │                         │
+│         │ [4.8][3.5][2.0][1.2] ✓  │ [ 2 ][ 0 ][ 3 ][ 1 ] ✓  │
+├─────────┼─────────────────────────┼─────────────────────────┤
+│ Swap 4  │ (no more swaps needed - │ array is sorted)        │
+│         │ [4.8][3.5][2.0][1.2] ✓  │ [ 2 ][ 0 ][ 3 ][ 1 ] ✓  │
+└─────────┴─────────────────────────┴─────────────────────────┘
+
+INVARIANT after every swap:
+  counts[k] is the value originally at position idx[k]
+  i.e., original[idx[k]] == counts[k]   for all k
+```
+
+### Step-by-Step Trace Table (Bubble Pass 1)
+
+```
+┌─────┬──────────┬─────────────────────┬──────────┬─────────────┐
+│ Pos │ Compare  │ counts[j], counts[j+1] │ Action   │ State after │
+├─────┼──────────┼─────────────────────┼──────────┼─────────────┤
+│ j=0 │ 3.5 ?  1.2 │ 3.5 > 1.2           │ ✗ NO SWAP│ [3.5,1.2,4.8,2.0]│
+│ j=1 │ 1.2 ?  4.8 │ 1.2 < 4.8           │ ✓ SWAP   │ [3.5,4.8,1.2,2.0]│
+│ j=2 │ 1.2 ?  2.0 │ 1.2 < 2.0           │ ✓ SWAP   │ [3.5,4.8,2.0,1.2]│
+└─────┴──────────┴─────────────────────┴──────────┴─────────────┘
+```
+
+### Full Bubble Sort - Descending, 4 Elements
 
 ```
 Initial state:
@@ -595,6 +690,92 @@ if __name__ == "__main__":
 ---
 
 ## 6. Dry Run with Multiple Examples
+
+### Mini-Example: 3-Element Quick Trace
+
+```
+Tiny case to memorize the pattern:
+
+Initial: counts=[1.0, 3.0, 2.0], idx=[0, 1, 2]
+
+Pass 1:
+  j=0: 1.0 < 3.0 → SWAP
+       counts=[3.0, 1.0, 2.0], idx=[1, 0, 2]
+  j=1: 1.0 < 2.0 → SWAP
+       counts=[3.0, 2.0, 1.0], idx=[1, 2, 0]
+
+Pass 2:
+  j=0: 3.0 > 2.0 → no swap
+  → swapped=False → EARLY EXIT
+
+FINAL: counts=[3.0, 2.0, 1.0], idx=[1, 2, 0]
+       rank 0 → original idx 1 ✓
+       rank 1 → original idx 2 ✓
+       rank 2 → original idx 0 ✓
+```
+
+### Edge Case: Single-Element / Empty Input
+
+```
+Edge case A - N=0 (empty array):
+  counts = [] , idx = []
+  Outer loop bound: i in range(0-1) = empty
+  → no iterations, returns immediately ✓
+
+Edge case B - N=1 (single element):
+  counts = [42.0], idx = [0]
+  Outer loop bound: i in range(0..-1) = empty
+  → no iterations, returns immediately ✓
+  Result: counts=[42.0], idx=[0] (unchanged)
+
+Edge case C - All equal values (boundary for stability):
+  counts = [5.0, 5.0, 5.0, 5.0]
+  idx    = [0,   1,   2,   3  ]
+  Pass 1: every compare hits "5.0 < 5.0" = false → NO SWAPS
+  swapped=false → EARLY EXIT after pass 1
+  Result: idx unchanged → [0,1,2,3] (stable!) ✓
+
+Edge case D - Reverse-sorted (worst case input):
+  counts = [1.0, 2.0, 3.0, 4.0]  (ascending; we want descending)
+  idx    = [0,   1,   2,   3  ]
+  N-1 passes needed, each does N-1-i swaps
+  Total swaps = N*(N-1)/2 = 6 for N=4
+  Final: counts=[4.0,3.0,2.0,1.0], idx=[3,2,1,0]
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Empty/single-element inputs are handled by the loop │
+│ bounds themselves - no special-case code needed.    │
+└─────────────────────────────────────────────────────┘
+
+### Tradeoff Comparison: Index Tracking vs Companion Struct vs Handle/ID
+
+```
+┌──────────────────────┬─────────────┬──────────────┬────────────────┐
+│ Approach             │ Memory       │ Cache Locality│ Sort Cost      │
+├──────────────────────┼─────────────┼──────────────┼────────────────┤
+│ Companion idx[]      │ +N*4 bytes   │ ✓ tight (2   │ 2 swaps/comp   │
+│ (this Q&A)           │              │ small arrays)│ (data + idx)   │
+├──────────────────────┼─────────────┼──────────────┼────────────────┤
+│ Companion struct     │ Same as data │ ✗ wider data │ 1 swap/comp    │
+│ {key, payload}[]     │ + payload    │ moves more   │ (struct copy   │
+│                      │              │ bytes        │ may be large)  │
+├──────────────────────┼─────────────┼──────────────┼────────────────┤
+│ Handle / ID with     │ +N*4 bytes   │ ✗ pointer    │ 1 ptr swap/cmp │
+│ pointer indirection  │ + indirection│ chase / cache│ (cheap) but    │
+│                      │              │ misses       │ load to compare│
+├──────────────────────┼─────────────┼──────────────┼────────────────┤
+│ argsort() permutation│ +N*4 bytes   │ ✓ best - data│ Indirect access│
+│ (compute then apply) │ (just perm)  │ untouched    │ during compare │
+└──────────────────────┴─────────────┴──────────────┴────────────────┘
+
+Recommendation:
+  Small payload (< 16 bytes):    Companion struct (1 swap)
+  Large payload (> 64 bytes):    Handle/argsort (avoid copies)
+  Small N + multiple parallel    Companion idx[] (this Q&A pattern -
+   companion arrays:             one sort drives reorder of all)
+```
 
 ### Example 2: 5 Elements with Ties
 

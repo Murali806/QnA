@@ -52,6 +52,46 @@ Where `hash_shift = 5`, `hash_mask = 0x7FFF` (15-bit, 32768 buckets).
 
 ## 2. Understanding the Problem
 
+### 2.0 Big-Picture Flow
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│  RABIN-KARP - ROLLING HASH SEARCH PIPELINE                       │
+└──────────────────────────────────────────────────────────────────┘
+
+  ┌─────────────┐    ┌──────────────┐
+  │ pattern P   │    │ text T       │  precompute phase
+  │ length m    │    │ length n     │  O(m)
+  └──────┬──────┘    └──────┬───────┘
+         │                  │
+         ▼                  ▼
+  ┌─────────────────────────────────┐
+  │ hash_P = poly_hash(P)           │  pattern hash (constant)
+  │ hash_W = poly_hash(T[0..m-1])   │  initial window hash
+  │ HIGH_POW = BASE^(m-1) mod MOD   │  precomputed multiplier
+  └────────────────┬────────────────┘
+                   │
+                   ▼  for i = 0..n-m   ┌─────────────────────┐
+  ┌────────────────────────────────┐  │ ROLL UPDATE (O(1)): │
+  │ if hash_W == hash_P:           │  │ remove T[i] left    │
+  │   if T[i..i+m-1] == P: MATCH ✓ │◀─│ add T[i+m] right    │
+  │   else: collision ✗            │  │ hash_W mod MOD      │
+  └────────────────┬───────────────┘  └─────────────────────┘
+                   │ slide right by 1                ▲
+                   └─────────────────────────────────┘
+                   │
+                   ▼
+              ┌─────────┐
+              │ matches │   list of starting indices
+              └─────────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The window's hash is updated in O(1) per shift -    │
+│ NOT recomputed from scratch. This is the "rolling". │
+└─────────────────────────────────────────────────────┘
+
 ### 2.1 Why String Matching Is Hard
 
 String matching appears trivial but has a well-known worst case:
@@ -124,7 +164,80 @@ Why this works (algebraically):
 
 ## 3. Visual Walkthrough
 
-### 3.1 Naive Approach — O(|T|*|P|) Worst Case
+### 3.0 State-Evolution: Rolling Hash Window Sliding Across Text
+
+```
+T = "abcabc"   P = "abc"  (m=3, BASE=31, MOD=10^9+7)
+hash(P) = 96354     HIGH_POW = 31^2 = 961
+
+┌──────┬─────────────────────────┬──────────┬─────────┐
+│ Step │ Window cursor over text │ hash_W   │ Verdict │
+├──────┼─────────────────────────┼──────────┼─────────┤
+│ i=0  │ ▶a  b  c  a  b  c       │  96354   │ MATCH ✓ │
+│      │ [a, b, c]                │          │ at 0    │
+├──────┼─────────────────────────┼──────────┼─────────┤
+│ i=1  │   a▶ b  c  a  b  c       │          │         │
+│      │   roll: -a (97), +a (97) │          │         │
+│      │   [b, c, a]              │  97344   │ ✗ skip  │
+├──────┼─────────────────────────┼──────────┼─────────┤
+│ i=2  │   a  b▶ c  a  b  c       │          │         │
+│      │   roll: -b (98), +b (98) │          │         │
+│      │   [c, a, b]              │  98244   │ ✗ skip  │
+├──────┼─────────────────────────┼──────────┼─────────┤
+│ i=3  │   a  b  c▶ a  b  c       │          │         │
+│      │   roll: -c (99), +c (99) │          │         │
+│      │   [a, b, c]              │  96354   │ MATCH ✓ │
+│      │                          │          │ at 3    │
+└──────┴─────────────────────────┴──────────┴─────────┘
+
+Hash transitions visualized:
+  96354 ──[roll]──▶ 97344 ──[roll]──▶ 98244 ──[roll]──▶ 96354
+   ↑                                                       ↑
+   └───────── cycle: hash returns to original ─────────────┘
+   (because text "abc" repeats periodically)
+```
+
+### 3.0.1 Step-by-Step Trace Table (Window Slide Arithmetic)
+
+```
+┌────┬─────────┬────────────────────────────────────────┬────────┐
+│ i  │ window  │ Roll computation                       │ hash_W │
+├────┼─────────┼────────────────────────────────────────┼────────┤
+│ 0  │ "abc"   │ initial: 97*961 + 98*31 + 99           │ 96354  │
+│ 1  │ "bca"   │ (96354 - 97*961)*31 + 97 = 3137*31+97  │ 97344  │
+│ 2  │ "cab"   │ (97344 - 98*961)*31 + 98 = 3166*31+98  │ 98244  │
+│ 3  │ "abc"   │ (98244 - 99*961)*31 + 99 = 3105*31+99  │ 96354  │
+└────┴─────────┴────────────────────────────────────────┴────────┘
+```
+
+### 3.0.2 Sequence/Timeline: Text Scan Showing Matches
+
+```
+Text: a b c a b c a b c a b d a b c
+Idx:  0 1 2 3 4 5 6 7 8 9 ...    14
+Pat:  a b c
+
+Time ───────────────────────────────────────────────────────▶
+
+i=0  [abc]                        ──▶ hash match ✓ verify ✓ MATCH
+i=1   [bca]                       ──▶ hash mismatch
+i=2    [cab]                      ──▶ hash mismatch
+i=3     [abc]                     ──▶ hash match ✓ verify ✓ MATCH
+i=4      [bca]                    ──▶ hash mismatch
+i=5       [cab]                   ──▶ hash mismatch
+i=6        [abc]                  ──▶ hash match ✓ verify ✓ MATCH
+i=7         [bca]                 ──▶ hash mismatch
+i=8          [cab]                ──▶ hash mismatch
+i=9           [abd]               ──▶ hash mismatch
+i=10           [bda]              ──▶ hash mismatch
+i=11            [dab]             ──▶ hash mismatch
+i=12             [abc]            ──▶ hash match ✓ verify ✓ MATCH
+
+Matches reported: [0, 3, 6, 12]  ✓
+Verifications:    4 (one per real match - no collisions in this case)
+```
+
+### 3.1 Naive Approach - O(|T|*|P|) Worst Case
 
 ```
 T = "a a a a a a a b"   (indices 0-7)
@@ -700,6 +813,114 @@ if __name__ == "__main__":
 ---
 
 ## 6. Dry Run with Multiple Examples
+
+### Mini-Example: Tiny Text "ababab" / Pattern "ab"
+
+```
+T = "ababab"  P = "ab"   (n=6, m=2)
+BASE=31, MOD=10^9+7
+HIGH_POW = 31^1 = 31
+
+hash(P) = 1*31 + 2 = 33    (using 'a'=1, 'b'=2 mapping)
+hash(T[0..1]) = "ab" = 33
+
+Slide trace:
+┌────┬──────┬─────────────────────────────────┬─────────┐
+│ i  │ win  │ Computation                     │ Verdict │
+├────┼──────┼─────────────────────────────────┼─────────┤
+│ 0  │ "ab" │ initial 33                      │ ✓ MATCH │
+│ 1  │ "ba" │ (33 - 1*31)*31 + 1 = 2*31+1=63  │ ✗       │
+│ 2  │ "ab" │ (63 - 2*31)*31 + 2 = 1*31+2=33  │ ✓ MATCH │
+│ 3  │ "ba" │ (33 - 1*31)*31 + 1 = 63          │ ✗       │
+│ 4  │ "ab" │ 33                              │ ✓ MATCH │
+└────┴──────┴─────────────────────────────────┴─────────┘
+
+Matches: [0, 2, 4]  ✓
+The hash oscillates between 33 ("ab") and 63 ("ba") periodically.
+```
+
+### Edge Case: Empty Pattern / Pattern Longer Than Text / Single Char
+
+```
+EDGE A - Pattern longer than text (m > n):
+  T="abc", P="abcd"
+  Loop: range(n-m+1) = range(0) → never executes
+  Result: [] ✓
+
+EDGE B - Empty pattern (m=0):
+  Convention varies. Common policy:
+    - Return all positions [0..n] (every position is a match)
+    - OR return error (depends on API contract)
+
+EDGE C - Pattern equals text (m == n):
+  T="abc", P="abc"
+  Loop iterates exactly once at i=0.
+  Compute initial hash; compare; verify.
+  Result: [0] ✓
+
+EDGE D - Single char (m=1):
+  T="banana", P="a"
+  HIGH_POW = 31^0 = 1
+  Roll: hash_W = (hash_W - T[i]) * 31 + T[i+1]
+        but for m=1, roll just becomes hash_W = T[i+1]
+  Equivalent to a linear scan.
+
+EDGE E - All-same character (worst case for hash distribution):
+  T="aaaa...a" (n chars), P="aa..a" (m chars)
+  Every window has the same hash → every position triggers verification
+  Time: O(n*m) - rolling hash provides no benefit here!
+  This is why competitive programming uses double hashing.
+
+EDGE F - Hash overflow (numerical):
+  Without (val + MOD) % MOD trick, subtraction can go negative
+  in two's-complement, then become huge unsigned → wrong hash.
+  ALWAYS add MOD before final mod to keep value non-negative.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Hash equality is necessary but NOT sufficient -     │
+│ ALWAYS verify on hash match to avoid false matches  │
+│ from collisions.                                    │
+└─────────────────────────────────────────────────────┘
+
+### Tradeoff Comparison: Rabin-Karp vs KMP vs Boyer-Moore vs Naive
+
+```
+┌─────────────────┬────────────┬────────────┬─────────┬──────────────┐
+│ Algorithm       │ Best       │ Worst      │ Preproc.│ Best for     │
+├─────────────────┼────────────┼────────────┼─────────┼──────────────┤
+│ Naive           │ O(n)       │ O(n*m)     │ None    │ Tiny m, code │
+│                 │            │            │         │ simplicity   │
+├─────────────────┼────────────┼────────────┼─────────┼──────────────┤
+│ Rabin-Karp      │ O(n+m)     │ O(n*m)     │ O(m)    │ Multi-pattern│
+│ (rolling hash)  │ expected   │ pathologic │         │ same length  │
+│                 │            │ inputs     │         │ Plagiarism   │
+│                 │            │            │         │ detect       │
+├─────────────────┼────────────┼────────────┼─────────┼──────────────┤
+│ KMP             │ O(n+m)     │ O(n+m)     │ O(m)    │ Single pat,  │
+│ (failure func)  │ guaranteed │ guaranteed │ failure │ streaming    │
+│                 │            │            │ table   │ never restart│
+├─────────────────┼────────────┼────────────┼─────────┼──────────────┤
+│ Boyer-Moore     │ O(n/m)     │ O(n*m)     │ O(m+Σ)  │ Long pattern │
+│ (skip table)    │ sublinear! │ rare       │         │ large alpha. │
+│                 │            │            │         │ grep / find  │
+├─────────────────┼────────────┼────────────┼─────────┼──────────────┤
+│ Aho-Corasick    │ O(n+sum|P|)│ same       │ O(sum|P│ Many patterns│
+│ (multi-pattern) │            │            │ + Σ)    │ IDS/AV scan  │
+├─────────────────┼────────────┼────────────┼─────────┼──────────────┤
+│ Z-algorithm     │ O(n+m)     │ O(n+m)     │ O(m)    │ Educational; │
+│                 │            │            │         │ z-array uses │
+└─────────────────┴────────────┴────────────┴─────────┴──────────────┘
+
+Decision matrix:
+  Long pattern, English text       → Boyer-Moore (BMH variant in grep)
+  Streaming/networked data         → KMP (no backtracking)
+  Many patterns simultaneously     → Aho-Corasick (suffix automaton)
+  Same-length patterns, K≤100      → Rabin-Karp (hash set lookup)
+  Sliding window over content      → Rabin (the hash itself, not search)
+                                       e.g. rsync, dedup, CDN cache
+```
 
 ### Example 1: "abcabcabc" searching for "abc"
 

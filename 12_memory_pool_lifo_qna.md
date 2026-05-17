@@ -40,6 +40,52 @@ Design a **fixed-size memory pool allocator** that:
 
 ## 2. Understanding the Problem
 
+### Big-Picture Flow
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  LIFO MEMORY POOL - END-TO-END LIFECYCLE                        │
+└─────────────────────────────────────────────────────────────────┘
+
+  ┌────────────────┐
+  │ pool_init(N)   │   one-time setup at boot
+  │ malloc(N*size) │
+  └───────┬────────┘
+          │
+          ▼
+  ┌──────────────────────────────────────────┐
+  │ Build LIFO free list                     │
+  │ for i = N-1 down to 0:                   │
+  │   block[i].next = head; head = &block[i] │
+  └───────┬──────────────────────────────────┘
+          │
+          ▼
+  ┌──────────────────────────────────────────┐
+  │ STEADY STATE: head ─▶ [B] ─▶ [B] ─▶ NULL │
+  └───┬──────────────────────────────────┬───┘
+      │                                  │
+      ▼                                  ▼
+  ┌─────────┐                       ┌─────────┐
+  │ alloc() │                       │ free(p) │
+  │ pop top │                       │ push top│
+  │ O(1)    │                       │ O(1)    │
+  └────┬────┘                       └────┬────┘
+       │                                 │
+       │  ┌──────────────────────────┐   │
+       └─▶│ Concurrent: tagged CAS   │◀──┘
+          │ on (ptr, version) word   │
+          │ defeats ABA              │
+          └──────────────────────────┘
+
+  Cache benefit: just-freed block returns first → L1-hot
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The free block IS the list node - intrusive linkage │
+│ means zero per-block bookkeeping overhead.          │
+└─────────────────────────────────────────────────────┘
+
 ### Why a Memory Pool?
 
 The general-purpose heap allocator (`malloc`/`free`) is powerful but comes with overhead:
@@ -110,6 +156,101 @@ This is called **intrusive linked list** — no separate node struct is needed; 
 ---
 
 ## 3. Visual Walkthrough
+
+### State-Evolution: Free-List Head Across alloc/free Operations
+
+```
+Stack-of-free-blocks visualization (head pointer + LIFO stack body).
+Pool has 4 blocks: A, B, C, D (initially all free, head→D).
+
+┌──────┬──────────────────────┬──────────────────┬───────────────┐
+│ Op   │ free-list (top→bot)  │ head pointer     │ in-use set    │
+├──────┼──────────────────────┼──────────────────┼───────────────┤
+│ INIT │ [D]──[C]──[B]──[A]──⊥│ head ─▶ D        │ {}            │
+│      │ TOP                  │                  │               │
+├──────┼──────────────────────┼──────────────────┼───────────────┤
+│      │                      │                  │               │
+│alloc │     [C]──[B]──[A]──⊥ │ head ─▶ C        │ {D}           │
+│ →D   │     TOP              │ returned: D      │               │
+├──────┼──────────────────────┼──────────────────┼───────────────┤
+│alloc │         [B]──[A]──⊥  │ head ─▶ B        │ {D, C}        │
+│ →C   │         TOP          │ returned: C      │               │
+├──────┼──────────────────────┼──────────────────┼───────────────┤
+│free  │     [C]──[B]──[A]──⊥ │ head ─▶ C        │ {D}           │
+│ (C)  │     TOP (cache-hot!) │                  │               │
+├──────┼──────────────────────┼──────────────────┼───────────────┤
+│alloc │         [B]──[A]──⊥  │ head ─▶ B        │ {D, C}        │
+│ →C   │         TOP          │ returned: C ✓    │               │
+│      │                      │ (LIFO: same block│               │
+│      │                      │  we just freed)  │               │
+└──────┴──────────────────────┴──────────────────┴───────────────┘
+
+The "top of stack" pointer changes by exactly one link per operation.
+```
+
+### Step-by-Step Trace Table (Sequential Operations)
+
+```
+┌────┬───────────┬──────┬────────────────────┬──────────────┐
+│ #  │ Operation │ free │ head→next chain    │ Returned     │
+├────┼───────────┼──────┼────────────────────┼──────────────┤
+│ 0  │ init      │ 4    │ D→C→B→A→⊥          │ -            │
+│ 1  │ alloc()   │ 3    │ C→B→A→⊥            │ D            │
+│ 2  │ alloc()   │ 2    │ B→A→⊥              │ C            │
+│ 3  │ alloc()   │ 1    │ A→⊥                │ B            │
+│ 4  │ alloc()   │ 0    │ ⊥                  │ A            │
+│ 5  │ alloc()   │ 0    │ ⊥                  │ NULL ✗ EMPTY │
+│ 6  │ free(A)   │ 1    │ A→⊥                │ -            │
+│ 7  │ free(D)   │ 2    │ D→A→⊥              │ -            │
+│ 8  │ alloc()   │ 1    │ A→⊥                │ D (LIFO)     │
+└────┴───────────┴──────┴────────────────────┴──────────────┘
+```
+
+### Sequence Diagram: Producer alloc/use/free Timeline (Single Thread)
+
+```
+Time ──────────────────────────────────────────────────────────▶
+
+Producer: ┌─alloc─┐         ┌─use B─┐    ┌─free B─┐
+          │  pop  │         │       │    │  push  │
+          │  →B   │         │ write │    │   B    │
+          └───┬───┘         │ data  │    └────┬───┘
+              │             └───┬───┘         │
+              └─────────────────┴─────────────┘
+                  block B held exclusively
+
+Pool head:    D→C→B→A      C→B→A           C→B→A          B→C→B→A
+              ▲                                            ▲
+              before                                       after free
+```
+
+### Sequence Diagram: ABA Failure Timeline (Two Threads, No Versioning)
+
+```
+Time ────────────────────────────────────────────────────────▶
+
+T1: read head=A  ............ stalled .................. CAS(A→B)
+                                                         ✗ SUCCEEDS
+                                                         (but B is
+                                                          stale!)
+T2:              alloc→A    alloc→B    free(A)
+                 head=B     head=C     head=A→C
+
+Pool head:  A→B→C→⊥  B→C→⊥  C→⊥      A→C→⊥  ─▶ T1's CAS:
+                                                head=A ✓ (looks same)
+                                                head←B
+                                                ✗✗✗ B IS IN USE ✗✗✗
+                                                CORRUPTION
+
+With tagged pointer (ABA fixed):
+T1: read (A,v=5)............................CAS((A,v=5)→(B,v=6))
+                                                ✗ FAILS - actual
+                                                  head=(A,v=8)
+T2:           pop(v=6)  pop(v=7)  push(v=8)
+              head=(B,5)head=(C,6)head=(A,8)
+
+T1 retries with fresh read → safe.
+```
 
 ### A) Initial Memory Layout After `pool_init(N=5, block_size=64)`
 
@@ -641,6 +782,101 @@ if __name__ == "__main__":
 ---
 
 ## 6. Dry Run with Multiple Examples
+
+### Mini-Example: 2-Block Pool
+
+```
+The smallest non-trivial pool. Easy to memorize.
+
+pool_init(2, 64):
+  head ─▶ [B1] ─▶ [B0] ─▶ ⊥        free=2
+
+p = alloc()       → p=B1, head ─▶ [B0] ─▶ ⊥        free=1
+q = alloc()       → q=B0, head ─▶ ⊥                free=0
+r = alloc()       → r=NULL (POOL EMPTY)            free=0
+free(p)           → head ─▶ [B1] ─▶ ⊥              free=1
+free(q)           → head ─▶ [B0] ─▶ [B1] ─▶ ⊥      free=2
+                                  (B0 on top - LIFO!)
+
+Note: free order matters for what comes back next:
+  pool_init                             head ─▶ B1 ─▶ B0
+  free(B1) only after alloc both        head ─▶ B1 ─▶ B0  (same)
+  free(B0) only after alloc both        head ─▶ B0 ─▶ B1  (reversed!)
+```
+
+### Edge Case: Pool Full / Empty Boundaries
+
+```
+EDGE CASE 1 - Empty pool (alloc when free=0):
+  head ─▶ ⊥    free=0
+  alloc() → check head==NULL → return NULL
+  Caller MUST handle NULL (no exception thrown).
+
+EDGE CASE 2 - Full pool (free of last in-use block):
+  head ─▶ ⊥                free=0   in_use={A,B}
+  free(B) → head ─▶ B ─▶ ⊥ free=1
+  free(A) → head ─▶ A ─▶ B ─▶ ⊥  free=2 (FULL)
+  Now: free=capacity, all blocks back on free list.
+
+EDGE CASE 3 - Double-free (BUG, but how the structure responds):
+  head ─▶ A ─▶ B ─▶ ⊥                  free=2
+  free(A) → A.next = head(=A) → CYCLE!
+            head ─▶ A ─▶ A ─▶ A ...   ✗ CORRUPTED
+  Detection: in_use flag check (debug build) or canary patterns.
+
+EDGE CASE 4 - free(NULL):
+  Standard practice: silently ignore (matches libc free()).
+    if (!ptr) return;
+  Avoids NULL deref while allowing cleanup paths to free unconditionally.
+
+EDGE CASE 5 - Capacity = 1 (single block):
+  head ─▶ B0 ─▶ ⊥
+  alloc() → head ─▶ ⊥, return B0
+  alloc() → return NULL
+  free(B0) → head ─▶ B0 ─▶ ⊥
+  Confirms LIFO algorithm degenerates correctly.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The ABA problem is invisible without a version tag  │
+│ - the pointer alone cannot distinguish "same block, │
+│ never moved" from "popped, used, freed back".       │
+└─────────────────────────────────────────────────────┘
+
+### Tradeoff Comparison: LIFO Pool vs Slab vs Buddy Allocator
+
+```
+┌──────────────────┬─────────┬───────────┬──────────┬─────────────┐
+│ Allocator        │ Sizes   │ alloc/free│ Fragment.│ Use case    │
+├──────────────────┼─────────┼───────────┼──────────┼─────────────┤
+│ LIFO Pool        │ Single  │ O(1)      │ None     │ Fixed-size  │
+│ (this Q&A)       │ size N  │ ~5 ns     │ (uniform)│ msg buffers │
+│                  │ only    │           │          │ kernel objs │
+├──────────────────┼─────────┼───────────┼──────────┼─────────────┤
+│ Slab Allocator   │ Multi   │ O(1) per  │ Internal │ Linux kernel│
+│ (one pool per    │ size    │ size      │ (rounded │ kmem_cache  │
+│ size class)      │ class   │ class     │  up)     │ (any obj)   │
+├──────────────────┼─────────┼───────────┼──────────┼─────────────┤
+│ Buddy System     │ 2^k     │ O(log N)  │ Internal │ Linux page  │
+│                  │ block   │ split/    │ (up to   │ allocator   │
+│                  │ sizes   │ merge     │ 50%)     │ FreeBSD VM  │
+├──────────────────┼─────────┼───────────┼──────────┼─────────────┤
+│ General malloc   │ Any     │ O(log N)  │ External │ Default     │
+│ (dlmalloc/glibc) │         │ ~50-200ns │ + intern.│ (heap)      │
+├──────────────────┼─────────┼───────────┼──────────┼─────────────┤
+│ Stack alloc      │ Any     │ O(1)      │ None     │ Bulk free   │
+│ (arena/bump)     │         │ pointer++ │ but no   │ (parser AST,│
+│                  │         │           │ free!    │ per-request)│
+└──────────────────┴─────────┴───────────┴──────────┴─────────────┘
+
+Decision tree:
+  Single fixed size, high frequency       → LIFO Pool (this Q&A)
+  Several fixed sizes, kernel objects     → Slab
+  Page-level memory, OS-internal          → Buddy
+  Variable sizes, general application     → malloc/jemalloc/tcmalloc
+  Bulk freed at once (request scope)      → Arena/bump
+```
 
 ### Example 1: Basic alloc/free sequence (N=4)
 

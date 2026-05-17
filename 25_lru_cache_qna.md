@@ -29,6 +29,47 @@ put(key, value)              → insert or update. If at capacity, evict the LRU
 
 ## 2. Understanding the Problem
 
+### Big-Picture Flow
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                LRU CACHE BIG-PICTURE FLOW                    │
+├──────────────────────────────────────────────────────────────┤
+│                                                              │
+│   get(k)/put(k,v)                                            │
+│        │                                                     │
+│        ▼                                                     │
+│   ┌─────────────┐                                            │
+│   │ map[k] hit? │                                            │
+│   └──┬───────┬──┘                                            │
+│  yes │       │ no                                            │
+│      ▼       ▼                                               │
+│  move_to    create node;                                     │
+│  front      insert head;                                     │
+│  return     map[k]=node;                                     │
+│  value      size++                                           │
+│             │                                                │
+│             ▼                                                │
+│         size > cap ?                                         │
+│             │                                                │
+│           yes                                                │
+│             ▼                                                │
+│         pop tail;                                            │
+│         del map[tail.key]                                    │
+│                                                              │
+│   Layout:                                                    │
+│      HEAD ←→ MRU ←→ ... ←→ LRU ←→ TAIL                       │
+│      map: key -> dll node ptr                                │
+└──────────────────────────────────────────────────────────────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Hash map gives O(1) lookup; doubly-linked list      │
+│ gives O(1) reorder/evict; together they give O(1)   │
+│ get and put — neither structure alone suffices.     │
+└─────────────────────────────────────────────────────┘
+
 ### What is LRU?
 
 An LRU cache discards the **least recently used** entry when it is full. "Recently used" means the most recent `get` or `put`. Two intuitions:
@@ -152,6 +193,159 @@ After:
 ---
 
 ## 4. Approach and Algorithm
+
+### State Evolution: Hash Map + DLL Across 6 Operations (capacity=3)
+
+```
+Ops: put(1,A) put(2,B) put(3,C) get(1) put(4,D) get(2)
+
+Step 1) put(1,A):
+   DLL:  H ↔ [1,A] ↔ T
+   Map:  {1->n1}
+
+Step 2) put(2,B):
+   DLL:  H ↔ [2,B] ↔ [1,A] ↔ T
+   Map:  {1->n1, 2->n2}
+
+Step 3) put(3,C):
+   DLL:  H ↔ [3,C] ↔ [2,B] ↔ [1,A] ↔ T
+   Map:  {1->n1, 2->n2, 3->n3}     size=3=cap
+
+Step 4) get(1):  hit; move n1 to front
+   Before: H ↔ [3,C] ↔ [2,B] ↔ [1,A] ↔ T
+   After : H ↔ [1,A] ↔ [3,C] ↔ [2,B] ↔ T
+   Map unchanged.   return A.
+
+Step 5) put(4,D):  miss; evict tail.prev = [2,B]
+   Evict: del Map[2]; remove n2; size=2
+   Insert: prepend [4,D]; size=3
+   DLL:  H ↔ [4,D] ↔ [1,A] ↔ [3,C] ↔ T
+   Map:  {1, 3, 4}
+
+Step 6) get(2):  miss; return -1; no state change.
+   DLL:  H ↔ [4,D] ↔ [1,A] ↔ [3,C] ↔ T
+   Map:  {1, 3, 4}
+```
+
+Combined map+DLL picture (after step 5):
+
+```
+   ┌────────────────────────────────────────────────┐
+   │ Map (hash table)                               │
+   │  1 ──┐    3 ──┐    4 ──┐                       │
+   └──────┼────────┼────────┼───────────────────────┘
+          │        │        │
+          ▼        ▼        ▼
+       ┌─────┐  ┌─────┐  ┌─────┐
+   H ⇄ │ 4,D │⇄│ 1,A │⇄│ 3,C │ ⇄ T          (DLL)
+       └─────┘  └─────┘  └─────┘
+       MRU ──────────────► LRU
+```
+
+### Trace Table: 6-Op Sequence
+
+```
+| step | op       | hit? | DLL after                  | evict | ret |
+|------|----------|------|----------------------------|-------|-----|
+| 1    | put 1,A  | -    | H↔1,A↔T                    | -     | -   |
+| 2    | put 2,B  | -    | H↔2,B↔1,A↔T                | -     | -   |
+| 3    | put 3,C  | -    | H↔3,C↔2,B↔1,A↔T            | -     | -   |
+| 4    | get 1    | yes  | H↔1,A↔3,C↔2,B↔T            | -     | A   |
+| 5    | put 4,D  | no   | H↔4,D↔1,A↔3,C↔T            | 2,B   | -   |
+| 6    | get 2    | no   | (unchanged)                | -     | -1  |
+```
+
+### Sequence/Timeline: get/put with Move-to-Front and Eviction
+
+```
+op:     put1   put2   put3    get1    put4    get2
+        │      │      │       │       │       │
+        ▼      ▼      ▼       ▼       ▼       ▼
+  size: 1      2      3       3       3*      3
+              ──────────FULL──────────▲       │
+                                       │      │
+                                   evict 2    miss
+                                   (tail.prev)
+
+DLL evolution (MRU left, LRU right):
+  put1:  [1]
+  put2:  [2 1]
+  put3:  [3 2 1]
+  get1:  [1 3 2]      <- move-to-front
+  put4:  [4 1 3]      <- evicted 2
+  get2:  [4 1 3]      <- miss (2 was evicted)
+```
+
+### Mini-Example: put That Updates Existing Key
+
+```
+State: H ↔ [5,50] ↔ [9,90] ↔ T, Map={5,9}, size=2, cap=3.
+
+put(5, 99):
+  map.get(5) = node5  (hit)
+  node5.value = 99
+  move_to_front(node5):
+    unlink:    H ↔ [9,90] ↔ T
+    insert hd: H ↔ [5,99] ↔ [9,90] ↔ T
+  size unchanged = 2
+  no eviction (size <= cap)
+
+State: H ↔ [5,99] ↔ [9,90] ↔ T
+```
+
+### Edge Case A: get on Empty Cache
+
+```
+Cache: H ↔ T, Map = {}, size=0.
+
+get(7):
+  key 7 in map? no -> return -1.
+  No DLL mutation, no allocation. O(1).
+```
+
+### Edge Case B: put When Full Triggers Eviction
+
+```
+Cache (cap=2): H ↔ [a,1] ↔ [b,2] ↔ T, Map={a,b}, size=2.
+
+put(c, 3):
+  miss -> create node c, prepend.
+  H ↔ [c,3] ↔ [a,1] ↔ [b,2] ↔ T,  size=3
+  size > cap (3 > 2) -> evict tail.prev = [b,2]:
+    dll_remove([b,2])
+    del Map[b]
+    free node
+  Final: H ↔ [c,3] ↔ [a,1] ↔ T,  Map={a,c},  size=2.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Eviction is O(1) only because the DLL tail sentinel │
+│ exposes the LRU node directly — no traversal, no    │
+│ scan, no priority queue needed.                     │
+└─────────────────────────────────────────────────────┘
+
+### Comparison Table: Cache Replacement Policies
+
+```
+| Policy   | Track                | Op cost  | Hit-rate      | Notes      |
+|----------|----------------------|----------|---------------|------------|
+| LRU      | recency (DLL+map)    | O(1)     | good general  | exact LRU  |
+| LFU      | freq counters        | O(1)*    | best on skew  | complex DS |
+| CLOCK    | accessed bit + ring  | O(1) avg | near-LRU      | OS pages   |
+| ARC      | 4 lists (T1,T2,B1,B2)| O(1)     | adaptive      | self-tunes |
+| FIFO     | insertion order      | O(1)     | poor          | trivial    |
+| Random   | none                 | O(1)     | mediocre      | embedded   |
+```
+
+Tradeoffs:
+- LRU: simple, exact recency; adversarial scan trashes the cache
+- LFU: best for skewed/Zipfian access; needs O(1) freq buckets
+- CLOCK: approximate LRU at zero pointer overhead; used by Linux
+- ARC: balances recency vs frequency; patented (IBM); used by ZFS
+- LRU is the canonical interview answer; CLOCK is the production answer
+
+## 4. Approach and Algorithm (continued)
 
 ### Data Structures
 

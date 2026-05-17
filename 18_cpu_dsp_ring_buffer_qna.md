@@ -56,6 +56,49 @@ A "skip" header is a header whose `flags` field has the SKIP bit set (e.g., `fla
 
 ## 2. Understanding the Problem
 
+### 2.0 Big-Picture Flow
+
+```
+              CPU-DSP RING BUFFER (no-wrap packet constraint)
+              ------------------------------------------------
+
+   ┌────────────────────────┐      ┌────────────────────────┐
+   │   PRODUCER (CPU)       │      │   CONSUMER (DSP)       │
+   │                        │      │                        │
+   │  write_packet(data)    │      │  read_packet(buf)      │
+   └───────────┬────────────┘      └────────────┬───────────┘
+               │                                │
+               ▼                                ▼
+   ┌────────────────────────────────────────────────────────┐
+   │           SHARED MEMORY (one cache line each)          │
+   │                                                        │
+   │  ┌──────────────────────┐  ┌──────────────────────┐    │
+   │  │ writer state (W)     │  │ reader state (R)     │    │
+   │  │  position, count     │  │  position, count     │    │
+   │  └──────────────────────┘  └──────────────────────┘    │
+   │           ▲                          ▲                 │
+   │           │ separate cache lines!    │                 │
+   │           │ (no false-sharing)       │                 │
+   │  ┌────────┴──────────────────────────┴───────────────┐ │
+   │  │  ring buffer bytes [0 .. length-1]               │ │
+   │  │  packets (header+payload+pad), or SKIP markers   │ │
+   │  └──────────────────────────────────────────────────┘ │
+   └────────────────────────────────────────────────────────┘
+                ▲                                ▲
+                │  memory-barrier publish        │  poll count
+                │  count++ AFTER data write      │  read AFTER count++
+                ▼                                ▼
+                       (lock-free via release/acquire)
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Banning packet straddle costs at most one SKIP      │
+│ header per wrap, but lets the reader trust that     │
+│ every header is contiguous — no split DMA, no       │
+│ partial-header reassembly.                          │
+└─────────────────────────────────────────────────────┘
+
 ### What is a ring buffer?
 
 A ring buffer (circular buffer) is a fixed-size array used as a FIFO queue. A write pointer advances as data is written; a read pointer advances as data is consumed. When either pointer reaches the end of the array, it wraps to 0. Because the array is used as if it were circular (the end connects back to the start), it is called a "ring."
@@ -223,6 +266,80 @@ Read pointer is at 16 (ready to read HDR2 next).
 After reading HDR2, read.position = 24.
 Then reader sees SKIP at 24 -> jumps to 0.
 Reads HDR3 at 0.
+```
+
+### 3.6 State-evolution: 5 packet writes with one SKIP-induced wrap
+
+```
+   Buffer length = 32 bytes.   [W] = write.position, [R] = read.position.
+   Each packet aligned to 8.   Header (H#) = 8 bytes; payload + pad to size.
+
+   t=0  empty:
+        ┌────────────────────────────────────────────────────────┐
+        │ . . . . . . . . . . . . . . . . . . . . . . . . . . .  │
+        └────────────────────────────────────────────────────────┘
+        offsets: 0       8       16      24      32
+        [W]=0  [R]=0   counts W=0 R=0
+
+   t=1  write P1 (payload 4B), size=16:
+        ┌──────────────────┬───────────────┬──────────────────────┐
+        │ H1 ABCD pad      │               │                      │
+        └──────────────────┴───────────────┴──────────────────────┘
+                          ▲
+                          [W]=16  [R]=0   W=1 R=0   (1 packet pending)
+
+   t=2  write P2 (payload 0B), size=8:
+        ┌──────────────────┬───────┬───────────────────────────────┐
+        │ H1 ABCD pad      │  H2   │                               │
+        └──────────────────┴───────┴───────────────────────────────┘
+                                  ▲
+                                  [W]=24  [R]=0   W=2 R=0
+
+   t=3  read P1: [R] advances by 16:
+        ┌──────────────────┬───────┬───────────────────────────────┐
+        │ H1 (consumed)    │  H2   │                               │
+        └──────────────────┴───────┴───────────────────────────────┘
+                          ▲       ▲
+                          [R]=16  [W]=24    W=2 R=1
+
+   t=4  write P3 (payload 5B), size=16:
+        tail_space = 32-24 = 8 < 16  ✗ does not fit before end.
+        Available at start: read.pos=16  ≥ 16  ✓ wrap permitted.
+        Write SKIP@24, then payload at offset 0:
+        ┌──────────────────┬───────┬─────────────┬─────────────────┐
+        │ H3 HELLO pad     │  H2   │             │      SKIP       │
+        └──────────────────┴───────┴─────────────┴─────────────────┘
+        ▲                          ▲                              ▲
+        new write started here     [R]=16  [W]=16 (after wrap)   end
+
+           Logical order of pending packets: P2 (at 16), then SKIP→P3 (at 0).
+           W=3, R=1.
+
+   t=5  read P2: header at 16, length=0, [R] += 8 → 24:
+                                  ▲
+                                  [R]=24  [W]=16
+        Reader's next read will hit SKIP at 24.
+
+   t=6  read SKIP→P3: jump [R] to 0, decode H3, copy "HELLO":
+        [R] += 16 → 16    [W]=16   ⇒ W=3 R=3 EMPTY again.
+
+   ──────────────────────────────────────────────────────────────────
+   Cache-line separation between read and write state (false-sharing):
+
+      Cache line A (64 B, owned-modified by CPU):
+        ┌───────────────────────────────────────────────┐
+        │ write.position │ write.count │ pad ........ . │   ← CPU writes
+        └───────────────────────────────────────────────┘
+                    ▲                              (DSP reads occasionally)
+
+      Cache line B (64 B, owned-modified by DSP):
+        ┌───────────────────────────────────────────────┐
+        │ read.position  │ read.count  │ pad ........ . │   ← DSP writes
+        └───────────────────────────────────────────────┘
+                    ▲                              (CPU reads occasionally)
+
+      Without 64-B alignment between the two structs, CPU and DSP would
+      ping-pong the same cache line on every update — slowdown of 5–10x.
 ```
 
 ### 3.5 Complete 4-packet scenario (fresh queue)
@@ -709,6 +826,156 @@ State after Example 1: write.pos=24, read.pos=24, counts=2
   returns b"HELLO"
 
   Final state: write.pos=16, read.pos=16, counts=3
+```
+
+### 3.7 Producer/Consumer timeline at the wrap event
+
+```
+   wall time  ────────────────────────────────────────────────────────▶
+
+   PRODUCER  : write hdr → write data → MB → count++ │   write hdr ...
+              ┌──────P1──────┐  ┌──P2──┐  ┌──── wrap+SKIP+P3 ────┐
+              │              │  │      │  │                      │
+              ▼              ▼  ▼      ▼  ▼                      ▼
+   buffer:   [data...........][.....][SKIP@24][data@0..15........]
+
+                                                  ▲ memory barrier (dmb st)
+                                                  │ before count++
+                                                  ▼
+   counts:    W=1            W=2     W=3 (after publishing P3)
+
+   CONSUMER:                  count? count?  count?
+              wait...   read P1   wait...   read P2  read SKIP  read P3
+                       │        │           │       │ jumps to 0│
+                       │        │           │       └─ R=24     │
+                       │        │           │                   │
+                       ▼        ▼           ▼                   ▼
+   counts:            R=0      R=1         R=2                 R=3
+
+           ─[ sees write.count > read.count ]─▶  reads payload, R++
+           ─[ on SKIP flag                  ]─▶  R := 0, re-decode header
+
+   Memory barrier placement:
+       producer:  [data writes] ──dmb st──▶ [count++ store]
+       consumer:  [count load]  ──dmb ld──▶ [data reads]
+
+   Any other ordering risks the consumer seeing count++ before
+   the data writes land, or stale data after a wrap.
+```
+
+### Step-by-step trace table: writer state across the 5-packet scenario
+
+```
+  ┌────┬──────────┬──────┬──────┬──────┬──────┬─────────────────────┐
+  │ op │ action   │ pkt  │ size │ W.pos│ R.pos│ note                │
+  ├────┼──────────┼──────┼──────┼──────┼──────┼─────────────────────┤
+  │ 1  │ write    │ P1   │  16  │   0→16│  0  │ tail_space=32 OK    │
+  │ 2  │ write    │ P2   │   8  │  16→24│  0  │ tail_space=16 OK    │
+  │ 3  │ read     │ P1   │  16  │  24  │ 0→16 │ R advances          │
+  │ 4a │ SKIP@W   │  -   │   8  │  24  │ 16   │ tail_space=8<16     │
+  │ 4b │ wrap     │  -   │   -  │ 24→0 │ 16   │ start at 0          │
+  │ 4c │ write    │ P3   │  16  │  0→16│ 16   │ start_space=16 OK   │
+  │ 5  │ read     │ P2   │   8  │  16  │16→24 │ no SKIP yet         │
+  │ 6a │ see SKIP │  -   │   -  │  16  │ 24   │ FLAG_SKIP set       │
+  │ 6b │ R := 0   │  -   │   -  │  16  │24→0  │ jump                │
+  │ 6c │ read     │ P3   │  16  │  16  │ 0→16 │ done                │
+  └────┴──────────┴──────┴──────┴──────┴──────┴─────────────────────┘
+                                  ▶ EMPTY (W.count=R.count=3)
+```
+
+### Mini-Example: tiny packet sequence with no wrap
+
+```
+  Queue: 16 bytes (pow-of-2). All ops aligned to 8.
+
+  Initial:   [..............]    W=0 R=0
+                                 W.cnt=0 R.cnt=0
+
+  write("X", seq=1)  size=8:
+             [H1 X.. ........]   W=8 R=0   (after MB, W.cnt=1)
+                  ▲
+
+  write("Y", seq=2)  size=8:
+             [H1 X.. H2 Y..  ]   W=16 R=0  (after MB, W.cnt=2)
+                       ▲
+
+  read() → "X"            R=8                  (R.cnt=1)
+  read() → "Y"            R=16                 (R.cnt=2)
+                                  EMPTY but W=R=16 (no wrap needed yet)
+
+  write("Z", seq=3) size=8:
+        tail_space=0, start_space=R=16 ≥ 8  ✓
+        SKIP@16? No: tail_space==0 still triggers wrap path; the
+        producer writes SKIP at offset 16 (which is == buffer end,
+        so it actually wraps W to 0 without storing SKIP if its
+        contract says "tail_space == 0 → just wrap"). Production
+        code uses the cleaner "always emit SKIP unless exactly
+        at the boundary" rule.
+             [H3 Z.. ........]   W=8 R=16→0 (consumer hits SKIP→0)
+```
+
+### Edge Case: packet larger than free wrap space
+
+```
+  Queue length = 32, payload = 30 bytes (size = align_up(30+8,8) = 40).
+
+  STATE A: even an empty queue can't hold this packet.
+      pkt_size(40) > queue_length(32)  →  permanent ENOMEM.
+      Validate at write_packet entry; production code rejects with
+      DSPQUEUE_PACKET_TOO_BIG before touching the ring.
+
+  STATE B: pkt_size <= queue_length, but doesn't fit before end AND
+           start space < pkt_size.
+      W.pos=24, R.pos=8, pkt_size=24.
+      tail_space = 32-24 = 8         ✗ (need 24)
+      start_space = R.pos = 8        ✗ (need 24)
+      Action: return -1 (queue full); caller must wait for R to advance.
+
+  STATE C: classic "doesn't fit at end, fits at start":
+      W.pos=24, R.pos=24, pkt_size=16.
+      tail_space=8, start_space=24    ✓
+      Emit SKIP@24, wrap W→0, place packet [0..16).
+
+  ┌──────────────────────────────────────────────────┐
+  │ Diagnostic decision tree:                        │
+  │                                                  │
+  │   pkt_size <= tail_space?                        │
+  │     yes ──▶ write at W                           │
+  │     no  ──▶ pkt_size <= R.pos?                   │
+  │              yes ──▶ SKIP@W, wrap, write at 0    │
+  │              no  ──▶ FULL (-1)                   │
+  └──────────────────────────────────────────────────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Lock-free SPSC queues are publish/subscribe in      │
+│ disguise: the data is the message, the count is the │
+│ "ready" flag, and the memory barrier is the seal.   │
+└─────────────────────────────────────────────────────┘
+
+### Comparison/Tradeoff Table — variable-length-packet ring designs
+
+```
+  ┌────────────────────┬────────┬────────┬────────────┬────────────────┐
+  │ Strategy           │ waste  │ reader │ producer   │ used by        │
+  │                    │ /wrap  │ logic  │ logic      │                │
+  ├────────────────────┼────────┼────────┼────────────┼────────────────┤
+  │ No-wrap + SKIP     │ ≤N-1 B │ simple │ medium     │ fastrpc_dspq.  │
+  │ Allow straddle     │  0     │ COMPLX │ simple     │ kernel kfifo   │
+  │  (split packets)   │        │ (state)│            │ (byte streams) │
+  │ Page-aligned       │ pkt%P  │ simple │ pad each   │ DPDK rings,    │
+  │  segments          │ bytes  │        │ packet     │ shared XDP     │
+  │ Two physical bufs  │   0    │ simple │ swap on    │ classic ping-  │
+  │  (ping-pong)       │        │        │ full       │  pong          │
+  │ Variable-len +     │   0    │ medium │ split data │ Linux netlink  │
+  │  iovec/scatter     │        │        │ + len pre. │                │
+  └────────────────────┴────────┴────────┴────────────┴────────────────┘
+
+  No-wrap + SKIP wins when:
+    - Reader runs on a DSP/microcontroller with simple DMA (no scatter).
+    - Header validation must be atomic (single 64-bit read).
+    - Average packet ≪ buffer size (low SKIP overhead amortized).
 ```
 
 ### Example 3: buffer full detection

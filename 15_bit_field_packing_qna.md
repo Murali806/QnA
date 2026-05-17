@@ -44,6 +44,63 @@ Bit layout (MSB to LSB):
 
 ## 2. Understanding the Problem
 
+### 2.0 Big-Picture Flow
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  64-BIT BIT-FIELD PACKING - END-TO-END                          │
+└─────────────────────────────────────────────────────────────────┘
+
+  Producer (CPU)                                Consumer (DSP)
+  ─────────────────                             ─────────────────
+  ┌───────────────┐
+  │ len, flags,   │   four logical fields
+  │ num_bufs,     │
+  │ seq_no        │
+  └───────┬───────┘
+          │
+          ▼
+  ┌──────────────────────────────────┐
+  │ pack(): for each field:          │
+  │   v = (field & MASK) << SHIFT    │   compile-time constants
+  │   acc |= v                       │   collapse to literal
+  └──────────┬───────────────────────┘
+             │
+             ▼
+  ┌──────────────────────────────────┐
+  │ ATOMIC 8-BYTE STORE              │   one STR / MOV QWORD
+  │ *header = acc;                   │   no torn write
+  └──────────┬───────────────────────┘
+             │
+             ▼
+  ┌──── shared memory ─────┐
+  │ 0x0703ABCD00001234    │ ─────────▶ ┌────────────────┐
+  │ 64-bit packed header   │             │ ATOMIC LOAD    │
+  └────────────────────────┘             └────────┬───────┘
+                                                  │
+                                                  ▼
+                                         ┌──────────────────────┐
+                                         │ unpack(): for field: │
+                                         │   v = (h >> SHIFT)   │
+                                         │       & MASK         │
+                                         └────────┬─────────────┘
+                                                  │
+                                                  ▼
+                                         ┌────────────────┐
+                                         │ len, flags, ...│
+                                         └────────────────┘
+
+  Update single field (flags) in place:
+    h = (h & ~(MASK<<SHIFT)) | ((new & MASK) << SHIFT)
+        └─── clear ─────┘     └──── insert ─────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Treat the 64-bit value as numeric, NOT as a byte    │
+│ array - this makes the layout endianness-immune.    │
+└─────────────────────────────────────────────────────┘
+
 ### Why pack fields into one integer?
 
 In systems programming — especially for message queues shared between processors — you frequently need to read or write a descriptor atomically. If the header were a C struct:
@@ -81,6 +138,125 @@ A reader on the DSP could observe a torn write: it might see the new `length` bu
 ---
 
 ## 3. Visual Walkthrough
+
+### 3.0 64-bit Register Layout - Field Boundaries (ASCII Map)
+
+```
+Bit position (MSB at left, LSB at right):
+
+ 63       56 55       48 47          32 31                            0
+  ┌─────────┬───────────┬──────────────┬───────────────────────────────┐
+  │ seq_no  │ num_bufs  │    flags     │           length              │
+  │ 8 bits  │  8 bits   │   16 bits    │           32 bits             │
+  └────┬────┴─────┬─────┴──────┬───────┴──────────────┬────────────────┘
+       │          │            │                      │
+       │          │            │                      │
+   SHIFT=56   SHIFT=48    SHIFT=32                SHIFT=0
+   MASK=0xFF  MASK=0xFF   MASK=0xFFFF             MASK=0xFFFFFFFF
+
+Hex digit map (each hex digit = 4 bits):
+  ┌────┬────┬────────┬────────────────┐
+  │ se │ nb │  flags │     length     │
+  │ XX │ XX │  XXXX  │    XXXXXXXX    │
+  └────┴────┴────────┴────────────────┘
+   2    2     4           8           ◀── hex digits
+
+Byte view (little-endian memory order, address +0..+7):
+  +0  +1  +2  +3  +4  +5  +6  +7
+  ┌──┬──┬──┬──┬──┬──┬──┬──┐
+  │ length lo──hi │flg│nb│sq│
+  └──┴──┴──┴──┴──┴──┴──┴──┘
+   ↑              ↑   ↑  ↑
+   bits 7:0       47: 55:63:
+                  32  48 56
+```
+
+### 3.0.1 State-Evolution: Packing Flow with OR Accumulation
+
+```
+Input: len=0x1234, flags=0xABCD, num_bufs=3, seq_no=7
+
+┌──────┬─────────────────────────┬─────────────────────────┐
+│ Step │ Operation               │ Accumulator (64-bit)    │
+├──────┼─────────────────────────┼─────────────────────────┤
+│ 0    │ acc = 0                 │ 0x0000_0000_0000_0000   │
+├──────┼─────────────────────────┼─────────────────────────┤
+│ 1    │ acc |= (len & MASK)<<0  │ 0x0000_0000_0000_1234   │
+│      │ length placed bits 31:0 │            ▲▲▲▲         │
+├──────┼─────────────────────────┼─────────────────────────┤
+│ 2    │ acc |= (flg & MASK)<<32 │ 0x0000_ABCD_0000_1234   │
+│      │ flags into bits 47:32   │      ▲▲▲▲               │
+├──────┼─────────────────────────┼─────────────────────────┤
+│ 3    │ acc |= (nb & MASK)<<48  │ 0x0003_ABCD_0000_1234   │
+│      │ num_bufs into 55:48     │   ▲▲                    │
+├──────┼─────────────────────────┼─────────────────────────┤
+│ 4    │ acc |= (sq & MASK)<<56  │ 0x0703_ABCD_0000_1234   │
+│      │ seq_no into 63:56       │ ▲▲                      │
+├──────┼─────────────────────────┼─────────────────────────┤
+│ DONE │ packed header value     │ 0x0703_ABCD_0000_1234 ✓ │
+└──────┴─────────────────────────┴─────────────────────────┘
+```
+
+### 3.0.2 State-Evolution: Unpacking Flow
+
+```
+Input: packed = 0x0703_ABCD_0000_1234
+
+┌──────┬───────────────────────────────┬─────────────────┐
+│ Step │ Operation                     │ Result          │
+├──────┼───────────────────────────────┼─────────────────┤
+│ 1    │ length   = packed & 0xFFFFFFFF│ 0x0000_1234     │
+│      │ (no shift; mask off high)     │                 │
+├──────┼───────────────────────────────┼─────────────────┤
+│ 2    │ flags    = (packed>>32)&0xFFFF│ 0x0000_ABCD     │
+│      │ shift right brings to bit 0   │                 │
+├──────┼───────────────────────────────┼─────────────────┤
+│ 3    │ num_bufs = (packed>>48)&0xFF  │ 0x03            │
+├──────┼───────────────────────────────┼─────────────────┤
+│ 4    │ seq_no   = (packed>>56)&0xFF  │ 0x07            │
+└──────┴───────────────────────────────┴─────────────────┘
+
+Recovered: (len=0x1234, flags=0xABCD, num_bufs=3, seq_no=7) ✓
+```
+
+### 3.0.3 State-Evolution: In-Place Single-Field Update (flags)
+
+```
+Input: header=0x0703_ABCD_0000_1234, new_flags=0x0001
+
+┌──────┬─────────────────────────────┬───────────────────────┐
+│ Step │ Operation                   │ Value                 │
+├──────┼─────────────────────────────┼───────────────────────┤
+│ 1    │ clear_mask = 0xFFFF<<32     │ 0x0000_FFFF_0000_0000 │
+├──────┼─────────────────────────────┼───────────────────────┤
+│ 2    │ ~clear_mask                 │ 0xFFFF_0000_FFFF_FFFF │
+├──────┼─────────────────────────────┼───────────────────────┤
+│ 3    │ header & ~clear_mask        │ 0x0703_0000_0000_1234 │
+│      │ (flags zeroed, rest intact) │       ▲▲▲▲ cleared    │
+├──────┼─────────────────────────────┼───────────────────────┤
+│ 4    │ (new_flags & 0xFFFF) << 32  │ 0x0000_0001_0000_0000 │
+├──────┼─────────────────────────────┼───────────────────────┤
+│ 5    │ step3 | step4               │ 0x0703_0001_0000_1234 │
+│      │ FINAL                       │       ▲▲▲▲ inserted   │
+└──────┴─────────────────────────────┴───────────────────────┘
+
+Other fields: 0x07 / 0x03 / 0x0000_1234 unchanged ✓
+```
+
+### 3.0.4 Step-by-Step Trace Table (Pack Operation)
+
+```
+┌────────┬─────────────┬─────────┬─────────────┬──────────────────────┐
+│ Field  │ Raw input   │ MASK    │ << SHIFT    │ Contribution         │
+├────────┼─────────────┼─────────┼─────────────┼──────────────────────┤
+│ length │ 0x0000_1234 │ 0xFFFFFFFF│ << 0       │ 0x0000_0000_0000_1234│
+│ flags  │ 0x0000_ABCD │ 0xFFFF    │ << 32      │ 0x0000_ABCD_0000_0000│
+│ numbufs│ 0x03        │ 0xFF      │ << 48      │ 0x0003_0000_0000_0000│
+│ seq_no │ 0x07        │ 0xFF      │ << 56      │ 0x0700_0000_0000_0000│
+├────────┴─────────────┴─────────┴─────────────┴──────────────────────┤
+│ OR all four contributions:           0x0703_ABCD_0000_1234           │
+└─────────────────────────────────────────────────────────────────────┘
+```
 
 ### 3.1 The 64-bit word as 8 labeled bytes
 
@@ -378,6 +554,117 @@ def update_flags(header: int, new_flags: int) -> int:
 ---
 
 ## 6. Dry Run
+
+### Mini-Example: Pack a Minimal Header (zeros + a single byte)
+
+```
+Input: len=0, flags=0, num_bufs=0, seq_no=42 (0x2A)
+
+  (0          & 0xFFFFFFFF) << 0   = 0x0000_0000_0000_0000
+  (0          & 0xFFFF)     << 32  = 0x0000_0000_0000_0000
+  (0          & 0xFF)       << 48  = 0x0000_0000_0000_0000
+  (0x2A       & 0xFF)       << 56  = 0x2A00_0000_0000_0000
+
+  OR ─────────────────────────────▶ 0x2A00_0000_0000_0000
+
+Verification:
+  byte[7] = 0x2A    ◀── seq_no
+  byte[6..0] = 0    ◀── all zero
+
+Unpack roundtrip:
+  seq_no   = (h >> 56) & 0xFF = 0x2A ✓
+  num_bufs = (h >> 48) & 0xFF = 0    ✓
+  flags    = (h >> 32) & 0xFFFF = 0  ✓
+  length   =  h        & 0xFFFFFFFF = 0 ✓
+```
+
+### Edge Case: Field Overflow Boundary (Width Mask Discipline)
+
+```
+EDGE A - Caller passes oversize value (mask saves us):
+  pack(len=0xDEADBEEF, flags=0xCAFEBABE, num_bufs=0xFF, seq_no=0xFF)
+                            ▲▲▲▲▲▲▲▲▲▲ 32-bit value passed to 16-bit slot!
+
+  Without mask:
+    (uint64_t)0xCAFEBABE << 32 = 0xCAFEBABE_00000000
+    OR with len at bits 31:0  = 0xCAFEBABE_DEADBEEF
+    bits 63:48 corrupt num_bufs and seq_no slots! ✗
+
+  With mask (& 0xFFFF):
+    (0xCAFEBABE & 0xFFFF) = 0xBABE
+    (0xBABE << 32) = 0x0000_BABE_0000_0000   ✓ stays in lane
+
+EDGE B - All bits set (boundary saturation):
+  pack(0xFFFFFFFF, 0xFFFF, 0xFF, 0xFF)
+  = 0xFFFF_FFFF_FFFF_FFFF (every bit 1)
+  unpack returns the same; round-trip ✓
+
+EDGE C - All zeros:
+  pack(0,0,0,0) = 0x0000_0000_0000_0000
+  Round-trip fine.
+  Note: zero is a valid header (some protocols use it as "no message").
+
+EDGE D - 32-bit shift UB in C:
+  uint32_t x = 1;
+  uint64_t y = x << 32;     // ✗ UNDEFINED BEHAVIOR - shift width >= type width
+  uint64_t y2 = (uint64_t)x << 32;   // ✓ OK - cast first
+
+EDGE E - Signed-shift surprise:
+  int32_t  s = -1;
+  uint64_t y = (uint64_t)s << 32;
+  s sign-extends to 0xFFFF_FFFF_FFFF_FFFF before shift,
+  result clobbers fields above bit 32. Always use unsigned types.
+
+EDGE F - Update flags with 0xFFFF (set all flag bits):
+  header & ~mask  → flags slot = 0
+  | (0xFFFF << 32) → flags slot = 0xFFFF
+  Result: flags region fully set, others untouched. ✓
+
+EDGE G - Update flags with 0 (clear all flag bits):
+  header & ~mask  → flags slot = 0
+  | (0 << 32)     → still 0
+  Result: flags region cleared, others untouched. ✓
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ ALWAYS cast to uint64_t BEFORE shifting - shifting  │
+│ a 32-bit value by ≥32 bits is undefined behavior.   │
+└─────────────────────────────────────────────────────┘
+
+### Tradeoff Comparison: Bit-Field Packing vs Structs vs Separate Fields
+
+```
+┌─────────────────────┬──────────┬────────────┬─────────┬────────────┐
+│ Approach            │ Atomic   │ Endianness │ Memory  │ Best for   │
+├─────────────────────┼──────────┼────────────┼─────────┼────────────┤
+│ Manual packing      │ ✓ Yes    │ ✓ Same     │ Compact │ IPC, MMIO, │
+│ uint64_t + shifts   │ (8B aligned│ on all   │ exactly │ network,   │
+│ (this Q&A)          │ store)   │ targets    │ 8 bytes │ this Q&A   │
+├─────────────────────┼──────────┼────────────┼─────────┼────────────┤
+│ C bit-field struct  │ ✗ No     │ ✗ MSB/LSB  │ Compact │ Single-CPU │
+│ struct{uint:32;...} │ (compiler│ ordering   │ but     │ in-process │
+│                     │ may R-M-W│ implement- │ padding │ flags only │
+│                     │ )        │ defined    │ may add │            │
+├─────────────────────┼──────────┼────────────┼─────────┼────────────┤
+│ Plain struct        │ ✗ Per-   │ ✓ Per-     │ 8 bytes │ Same-arch  │
+│ {u32, u16, u8, u8}  │ field    │ field      │ (with   │ in-proc    │
+│                     │ writes   │ portable   │ padding)│ no IPC     │
+├─────────────────────┼──────────┼────────────┼─────────┼────────────┤
+│ Separate vars       │ ✗ N      │ ✓          │ ≥ 8 B   │ Local      │
+│ uint32_t len; ...   │ writes   │            │ scattered│ logic only│
+├─────────────────────┼──────────┼────────────┼─────────┼────────────┤
+│ Protocol Buffers    │ ✗        │ ✓          │ Variable│ Cross-lang │
+│ / FlatBuffers       │ varint   │            │ overhead│ RPC        │
+└─────────────────────┴──────────┴────────────┴─────────┴────────────┘
+
+When to pick which:
+  Cross-CPU / cross-DSP shared mem  → uint64_t pack (this Q&A)
+  Hardware register access          → uint64_t pack (atomic + endian)
+  Fast in-process flags             → C bit-field (terse, compiler does it)
+  General data exchange (HTTP/RPC)  → ProtoBuf/FlatBuf (extensible)
+  Local short-lived state           → separate variables (clarity wins)
+```
 
 ### Example 1: pack + unpack round-trip
 

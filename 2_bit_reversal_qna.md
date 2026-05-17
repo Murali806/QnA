@@ -100,6 +100,63 @@ Reading left to right at the leaves:
 The bit-reversal permutation is exactly the leaf ordering after the recursive
 even/odd splits. A fast in-place FFT reads the input in this permuted order.
 
+### Big-Picture Flow
+
+```
+   ┌────────────────┐    ┌────────────────────────┐    ┌────────────────┐
+   │  Input         │    │  REPEAT n times:       │    │  Output        │
+   │  x (n bits)    │───▶│   bit = x & 1          │───▶│  y = reversed  │
+   │  y = 0         │    │   y   = (y << 1) | bit │    │  n-bit value   │
+   │                │    │   x   = x >> 1         │    │                │
+   └────────────────┘    └────────────────────────┘    └────────────────┘
+        ▲                        ▲                            ▲
+   read LSBs of x          shift y up, OR new bit       y holds the
+   one at a time           into y's new bit 0           reversed bits
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Reading bits of x from LSB→MSB and writing them to  │
+│ y's LSB while shifting y left is exactly equivalent │
+│ to copying x's bit[i] into y's bit[n-1-i]: a mirror.│
+└─────────────────────────────────────────────────────┘
+```
+
+### State-Evolution Snapshots — bitrev(13, 4) = 1101
+
+```
+Iter:    0           1            2            3            4
+        ─────       ─────        ─────        ─────        ─────
+x:      1101        ▶0110        ▶0011        ▶0001        ▶0000
+y:      0000        ▶0001        ▶0010        ▶0101        ▶1011
+        (init)      (LSB=1)      (LSB=0)      (LSB=1)      (LSB=1)
+
+         │            │             │             │             │
+         │            ▼             ▼             ▼             ▼
+         │      x's bit[0]    x's bit[1]    x's bit[2]    x's bit[3]
+         │      lands in      lands in      lands in      lands in
+         │      y's bit[0]    y's bit[1]    y's bit[2]    y's bit[3]
+         │
+         ▼
+     start state                                        result = 0xB = 11
+```
+
+### Step-by-Step Trace Table — bitrev(13, 4)
+
+```
+┌──────┬───────────┬──────┬───────────┬───────────────────┬───────────┐
+│ iter │ x before  │ x&1  │ y before  │ y = (y<<1)|(x&1)  │ x >>= 1   │
+├──────┼───────────┼──────┼───────────┼───────────────────┼───────────┤
+│  1   │ 1101 (13) │  1   │ 0000 (0)  │ 0001 (1)          │ 0110 (6)  │
+│  2   │ 0110 ( 6) │  0   │ 0001 (1)  │ 0010 (2)          │ 0011 (3)  │
+│  3   │ 0011 ( 3) │  1   │ 0010 (2)  │ 0101 (5)          │ 0001 (1)  │
+│  4   │ 0001 ( 1) │  1   │ 0101 (5)  │ 1011 (11)         │ 0000 (0)  │
+└──────┴───────────┴──────┴───────────┴───────────────────┴───────────┘
+                                              ▲
+                                         final y = 11 ✓
+```
+
 ---
 
 ## 3. Visual Walkthrough
@@ -422,6 +479,45 @@ After swap(1,4) and swap(3,6): [x0, x4, x2, x6, x1, x5, x3, x7]
 This matches the bit-reversed order!
 ```
 
+### Mini-Example — bitrev(0b101, 3) = 0b101 (palindrome, smallest demo)
+
+```
+x = 101  (decimal 5),  n = 3,  y starts 000
+
+┌──────┬─────────┬─────┬─────────┬───────────────────┬──────────┐
+│ iter │ x       │ x&1 │ y       │ y = (y<<1)|(x&1)  │ x >>= 1  │
+├──────┼─────────┼─────┼─────────┼───────────────────┼──────────┤
+│  1   │ 101 (5) │  1  │ 000 (0) │ 001 (1)           │ 010 (2)  │
+│  2   │ 010 (2) │  0  │ 001 (1) │ 010 (2)           │ 001 (1)  │
+│  3   │ 001 (1) │  1  │ 010 (2) │ 101 (5)           │ 000 (0)  │
+└──────┴─────────┴─────┴─────────┴───────────────────┴──────────┘
+
+Result y = 101 = 5  ✓ (5 is a 3-bit palindrome)
+```
+
+### Edge Case — bitrev(x, 0) and bitrev(0, n)
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ EDGE CASE: n = 0  (empty bit field)                          │
+│   while loop runs 0 times → return y = 0  (no work)          │
+│                                                              │
+│ EDGE CASE: x = 0, any n                                      │
+│   every LSB is 0 → y stays 0 throughout → return 0           │
+│   (zero is a fixed point of bit reversal at any width)       │
+│                                                              │
+│ EDGE CASE: x already has bits beyond n set (caller bug)      │
+│   bitrev(0xFF, 4): only bits[3:0] are reversed; the upper    │
+│   4 bits of x are silently consumed by the shifts but only   │
+│   the n iterations run, so result is bitrev(0xF,4)=0xF.      │
+│                                                              │
+│ EDGE CASE: n = 32 on uint32_t                                │
+│   final x>>=1 leaves x=0; y holds full 32-bit reversal.      │
+│   For n=32 on the LOOP version, the shift `x >>= 1` is fine; │
+│   the parallel-mask version computes the same in 5 ops.      │
+└──────────────────────────────────────────────────────────────┘
+```
+
 ---
 
 ## 7. Complexity Analysis
@@ -582,6 +678,39 @@ uint32_t bitrev32(uint32_t x)
 Firmware typically uses a lookup table for small FFT sizes (N ≤ 512)
 because the table fits in L1 cache and the DSP has wide data buses.
 For larger FFTs, the O(log n) mask approach avoids the 512-byte table.
+```
+
+### Detailed Tradeoff Table
+
+```
+╔══════════════════╦═══════════╦═══════════╦═══════════╦═══════════════╗
+║ Method           ║ Time/call ║ Code size ║ Data size ║ Best for      ║
+╠══════════════════╬═══════════╬═══════════╬═══════════╬═══════════════╣
+║ Loop O(n)        ║ ~n cycles ║ ~10 bytes ║ 0         ║ ROM-tight,    ║
+║                  ║           ║           ║           ║ small n       ║
+╠══════════════════╬═══════════╬═══════════╬═══════════╬═══════════════╣
+║ Parallel masks   ║ ~5 cycles ║ ~30 bytes ║ 0         ║ throughput,   ║
+║ (5 swaps for 32) ║ (const)   ║           ║           ║ no lookup mem ║
+╠══════════════════╬═══════════╬═══════════╬═══════════╬═══════════════╣
+║ 256-byte table   ║ 4 lookups ║ ~20 bytes ║ 256 B     ║ medium n,     ║
+║ (8-bit chunks)   ║ + shifts  ║           ║           ║ cached data   ║
+╠══════════════════╬═══════════╬═══════════╬═══════════╬═══════════════╣
+║ Full N-table     ║ 1 lookup  ║ ~5 bytes  ║ 4·N B     ║ FFT init only,║
+║ (precomputed)    ║ O(1)      ║           ║           ║ N fixed       ║
+╠══════════════════╬═══════════╬═══════════╬═══════════╬═══════════════╣
+║ HW BREV instr    ║ 1 cycle   ║ 4 bytes   ║ 0         ║ Hexagon DSP   ║
+║ (Hexagon)        ║           ║           ║           ║ (production)  ║
+╚══════════════════╩═══════════╩═══════════╩═══════════╩═══════════════╝
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ The parallel-mask trick generalises: any operation  │
+│ that "permutes within a fixed-size lane" can be     │
+│ reduced to O(log W) mask+shift passes — see also    │
+│ popcount, bswap, parallel suffix sums.              │
+└─────────────────────────────────────────────────────┘
 ```
 
 ---

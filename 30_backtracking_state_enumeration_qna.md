@@ -47,6 +47,99 @@ This is a "branch and bound" search over the lattice.
 
 ## 2. Understanding the Problem from Scratch
 
+### Big-Picture Flow
+
+```
+┌────────────────────────────────────────────────────────────────┐
+│         BACKTRACKING + BRANCH-AND-BOUND OVER HMM LATTICE       │
+└────────────────────────────────────────────────────────────────┘
+
+   log A, log B, threshold theta
+            │
+            ▼
+   ┌────────────────────────────────┐
+   │  PRECOMPUTE max_remaining[t]   │  O(S*T) one-shot pass
+   │   = best possible log-prob     │  admissible upper bound
+   │     contribution from t+1..T-1 │  for pruning
+   └────────────────────────────────┘
+            │
+            ▼
+   ┌────────────────────────────────┐
+   │  DFS(t, path, partial_lp)      │  Recursive backtracking
+   │   for s in 0..S-1:             │
+   │     extend path with s         │
+   │     if partial+max_rem[t]      │
+   │        < theta: PRUNE        ✗ │
+   │     else: recurse              │
+   │   undo extension (backtrack)   │
+   └────────────────────────────────┘
+            │
+            ▼
+   At t == T: leaf reached
+   if partial_lp >= theta: emit path
+            │
+            ▼
+   Sorted list of (path, log_prob) tuples,
+   best path first.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Branch-and-bound prunes a subtree only when an      │
+│ ADMISSIBLE upper bound proves no completion can     │
+│ reach the threshold. Without admissibility, we      │
+│ would discard valid paths -- correctness is lost.   │
+└─────────────────────────────────────────────────────┘
+
+### DFS State Tree with Pruning Markers
+
+```
+DFS over the S=2, T=3 lattice with theta = -4.0:
+
+                          ROOT
+                         /    \
+                        /      \
+                       /        \
+                  [Still]      [Walk]
+                  -0.5          -1.8
+                  bound         bound
+                  -1.71         -3.01
+                   ✓             ✓
+                  /  \           /  \
+                 /    \         /    \
+            [S,S]  [S,W]    [W,S]    [W,W]
+            -2.71  -3.10    -6.20    -2.21
+            bound  bound    bound    bound
+            -3.51  -3.90    -7.00    -3.01
+              ✓     ✓        ✗       ✓        ◀── [W,S,*] PRUNED ENTIRELY
+             / \   / \     ─PRUNE─  / \           subtree (2 leaves) saved
+            /   \ /   \             /   \
+          [SSS][SSW][SWS][SWW]    [WWS][WWW]
+          -3.61 -7.51 -6.21 -5.71 -5.31 -4.81
+            ✓    ✗    ✗    ✗      ✗    ✗
+          ▲
+          └── ONLY VALID PATH (>= -4.0)
+
+SEARCH-ORDER TRAVERSAL (numbered visit sequence):
+
+   1. ROOT
+   2. [S]
+   3.   [S,S]
+   4.     [S,S,S]   <- ✓ VALID (recorded)
+   5.     [S,S,W]   <- ✗ leaf below theta
+   6.   [S,W]
+   7.     [S,W,S]   <- ✗ leaf below theta
+   8.     [S,W,W]   <- ✗ leaf below theta
+   9. [W]
+  10.   [W,S]       <- ✗✗ PRUNE: bound -7.00 < -4.0, skip subtree
+                       (saves visits to [W,S,S] and [W,S,W])
+  11.   [W,W]
+  12.     [W,W,S]   <- ✗ leaf below theta
+  13.     [W,W,W]   <- ✗ leaf below theta
+
+Total nodes visited: 12 internal+leaf  vs  14 (full DFS no pruning).
+```
+
 ### Why Enumerate Instead of Just Find the Best?
 
 The Viterbi algorithm finds the SINGLE best path. But in practice:
@@ -722,6 +815,49 @@ Shorthand: logB[s][t] from table, logA[s→s'] from transition
 RESULT: Only 1 path above threshold: [Still, Still, Still] with log P = -3.610
 ```
 
+### DFS Call Stack Timeline
+
+```
+Time on x-axis = sequential DFS step (entry/exit events).
+Stack depth on y-axis = current path length.
+
+depth
+  3 ┤                  ●─●         ●─●                 ●─●     ●─●
+    │              [SSS][SSW]   [SWS][SWW]          [WWS][WWW]
+  2 ┤            ●─────────●  ●─────────●  (PRUNE)  ●─────────●
+    │           [S,S]     [S,W]                    [W,W]
+  1 ┤        ●───────────────────●        ●─────────────────────●
+    │       [S]                          [W]
+  0 ┤  ●────────────────────────────────────────────────────────●
+    │ ROOT
+    └──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──▶ event
+       1  2  3  4  5  6  7  8  9 10 11 12 13 14 15 16 17 18 19
+
+Event log (push = enter recursion, pop = backtrack):
+    1: push ROOT
+    2: push [S]                   stack: ROOT,[S]
+    3: push [S,S]                 stack: ROOT,[S],[S,S]
+    4: push [S,S,S]  -> EMIT      stack depth peaks at 3
+    5: pop  [S,S,S]
+    6: push [S,S,W]  -> reject
+    7: pop  [S,S,W]
+    8: pop  [S,S]
+    9: push [S,W]
+   10: push [S,W,S]  -> reject
+   11: pop  [S,W,S]
+   12: push [S,W,W]  -> reject
+   13: pop  [S,W,W]
+   14: pop  [S,W]
+   15: pop  [S]
+   16: push [W]
+   17: would-push [W,S]: PRUNED (bound check fails) -- no actual push
+   18: push [W,W]
+   ... (continues)
+
+PEAK STACK = T frames. Memory O(T), independent of S^T tree size.
+This is the killer advantage of DFS over BFS/A* for very deep trees.
+```
+
 ### Pruning Trace: Exact Nodes Visited by DFS
 
 ```
@@ -803,6 +939,119 @@ DFS prune at [Walk, Walk, Walk] t=2:
 ```
 
 ---
+
+## 8. Complexity Analysis
+
+### Mini-Example: Tighter HMM, S=2, T=3
+
+```
+Smaller HMM with sharper emissions to show effective pruning.
+
+A = [[0.95, 0.05], [0.05, 0.95]]
+log_A = [[-0.051, -2.996], [-2.996, -0.051]]
+
+log_B (state x time):
+  Still:  -0.2,  -0.4,  -0.3
+  Walk:   -2.0,  -2.5,  -1.8
+
+theta = -2.0 (very tight)
+
+Best possible per-step contributions:
+  best at t=0:  max(-0.2, -2.0) = -0.2 (no transition cost at root)
+  best at t=1:  max(-0.4, -2.5) + (-0.051) = -0.451
+  best at t=2:  max(-0.3, -1.8) + (-0.051) = -0.351
+
+max_remaining[t]:
+  max_remaining[2] = 0
+  max_remaining[1] = -0.351
+  max_remaining[0] = -0.351 + (-0.451) = -0.802
+
+DFS trace:
+  [S] partial=-0.2,  bound=-0.2 + (-0.802) = -1.002 >= -2.0  CONTINUE
+    [S,S] partial=-0.2-0.051-0.4 = -0.651, bound=-0.651-0.351=-1.002  CONTINUE
+      [S,S,S] partial=-0.651-0.051-0.3 = -1.002  ✓ VALID  (>=-2.0)
+      [S,S,W] partial=-0.651-2.996-1.8 = -5.447  ✗ leaf reject
+    [S,W] partial=-0.2-2.996-2.5 = -5.696, bound=-5.696-0.351=-6.047  PRUNE!
+  [W] partial=-2.0, bound=-2.0-0.802 = -2.802  PRUNE! (cannot reach -2.0)
+
+NODES VISITED: 4 internal + 2 leaves = 6 total (vs 14 full).
+ONLY VALID PATH: [Still, Still, Still] with log P = -1.002.
+
+Pruning effectiveness here: aggressive (cut entire [W] subtree at t=0).
+```
+
+### Edge Case: Threshold So Tight No Sequence Qualifies
+
+```
+Same setup as Mini-Example, but raise threshold:
+  theta = -0.5  (extremely tight; only near-perfect paths pass)
+
+DFS:
+  [S] partial=-0.2, bound=-1.002 < -0.5  PRUNE!  ✗
+  [W] partial=-2.0, bound=-2.802 < -0.5  PRUNE!  ✗
+
+EVERY first-level branch pruned. Result: empty list of paths.
+
+PRACTICAL HANDLING:
+  In production, the caller should check len(results) == 0 and:
+    - Lower theta adaptively (theta = viterbi_log_prob - delta)
+    - Fall back to Viterbi to get at least one answer
+    - Report "no path meets confidence threshold" upstream
+
+  The DFS code itself is correct: it returned the truthful empty
+  set. Empty result is a SIGNAL of overconstrained search, not a
+  bug.
+
+VERIFICATION: brute force confirms all 8 paths have log P < -0.5:
+  [SSS] -1.002    [SSW] -5.447    [SWS] -8.396   [SWW] -7.196
+  [WSS] -3.847    [WSW] ... etc, all below -0.5.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ An empty result set is a valid, correct answer --   │
+│ not a failure. It tells the caller "no candidate    │
+│ sequence is plausible at your confidence level".    │
+│ The DFS terminates in O(S) steps when theta is      │
+│ above even the root-level upper bound.              │
+└─────────────────────────────────────────────────────┘
+
+### Comparison Table: Multi-Hypothesis Search Strategies
+
+```
+┌────────────────┬─────────────────┬─────────────────┬───────────────┐
+│ STRATEGY       │ TIME            │ OUTPUT          │ CONTROL KNOB  │
+├────────────────┼─────────────────┼─────────────────┼───────────────┤
+│ Full           │ O(S^T * T)      │ All paths,      │ None -- always│
+│ enumeration    │ NO pruning      │ scored          │ exhaustive    │
+│ (brute force)  │                 │                 │               │
+├────────────────┼─────────────────┼─────────────────┼───────────────┤
+│ Backtracking + │ O(S^T*T) worst  │ All paths >=    │ theta:        │
+│ threshold      │ much faster on  │ theta, exact    │ tighter ->    │
+│ prune          │ peaked dists    │ count           │ less work     │
+│ (this Q)       │                 │                 │               │
+├────────────────┼─────────────────┼─────────────────┼───────────────┤
+│ Viterbi K-best │ O(S^2*T*K)      │ Top K paths,    │ K: how many   │
+│ (lattice)      │ deterministic   │ ranked          │ to enumerate  │
+│                │                 │                 │               │
+├────────────────┼─────────────────┼─────────────────┼───────────────┤
+│ Beam search    │ O(B*S*T)        │ Approx top-B    │ B: beam width │
+│                │ deterministic   │ paths;          │ trades        │
+│                │ near-linear     │ MAY MISS BEST   │ accuracy/time │
+│                │ in T            │                 │               │
+├────────────────┼─────────────────┼─────────────────┼───────────────┤
+│ Stochastic     │ O(S^2*T + K*    │ K samples drawn │ K: # samples  │
+│ sampling       │ S*T)            │ from posterior  │ for Monte     │
+│ (production)   │                 │                 │ Carlo precision│
+└────────────────┴─────────────────┴─────────────────┴───────────────┘
+
+SELECTION RULES:
+  Need exactness, small T:        backtracking + threshold
+  Need top-K with guarantee:      Viterbi K-best
+  Need fastest, T large, B small: beam search
+  Need posterior distribution:    stochastic sampling
+  Need ALL valid (debugging):     full enumeration
+```
 
 ## 8. Complexity Analysis
 

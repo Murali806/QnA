@@ -32,6 +32,50 @@ The `fastrpc_dspqueue` and audio DMA paths exchange PCM frames between the DSP h
 
 ## 2. Understanding the Problem
 
+### 2.0 Big-Picture Flow
+
+```
+                 SPSC LOCK-FREE RING BUFFER
+                 ----------------------------
+
+   ┌────────────────────┐                ┌────────────────────┐
+   │   PRODUCER (P)     │                │   CONSUMER (C)     │
+   │ owns: tail         │                │ owns: head         │
+   │ reads:  head       │                │ reads:  tail       │
+   └────────┬───────────┘                └────────┬───────────┘
+            │                                     │
+            ▼                                     ▼
+   ┌──────────────────────────────────────────────────────────┐
+   │           SHARED storage  buf[N]  (N = power of 2)       │
+   │                                                          │
+   │  index → physical slot:   slot = index & (N-1)           │
+   │                                                          │
+   │  ┌────┬────┬────┬────┬────┬────┬────┬────┐              │
+   │  │ s0 │ s1 │ s2 │ s3 │ s4 │ s5 │ s6 │ s7 │  N=8         │
+   │  └────┴────┴────┴────┴────┴────┴────┴────┘              │
+   │      ▲                          ▲                       │
+   │      head & mask                tail & mask              │
+   └──────────────────────────────────────────────────────────┘
+
+   push():  if (tail-head)==N → full, else
+              buf[tail&mask] = item
+              ──[release]──▶ tail++       (publishes data + count)
+
+   pop() :  if head==tail   → empty, else
+              ──[acquire]──▶ load tail    (synchronizes-with release)
+              item = buf[head&mask]
+              ──[release]──▶ head++
+
+   No locks, no CAS — single-writer-per-variable invariant.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Monotonic indices + power-of-2 mask let us encode   │
+│ "count" and "slot" in one 32-bit number — and       │
+│ unsigned subtraction stays correct across wrap.     │
+└─────────────────────────────────────────────────────┘
+
 ### What is a Ring Buffer?
 
 A ring buffer (circular buffer) is a fixed-size array that treats its storage as if the two ends are connected. Instead of shifting elements on removal, two index pointers walk forward, and when they reach the end of the array they wrap around to the beginning.
@@ -199,6 +243,50 @@ Ring visualization:
   ... C -> D -> E -> F ...
       ^              ^
     head            tail
+```
+
+### Part E: State-evolution — head/tail monotonic indices with barriers
+
+```
+   N=4, mask=3.  Indices grow forever; physical slot = idx & 3.
+
+   Producer view of its own tail:
+     time ───────────────────────────────────────────────────────▶
+     tail :  0 ─▶ 1 ─▶ 2 ─▶ 3 ─▶ 4 ─▶ 5 ─▶ 6 ─▶ 7 ─▶ 8 ─▶ 9
+                  ▲release each step (publishes the slot write)
+
+   Consumer view of its own head:
+     time ─────────────────────────────────▶
+     head :  0 ─────▶ 1 ─▶ 2 ─▶ 3 ─▶ 4 ─▶ 5
+                  ▲release each step
+
+   Combined occupancy = tail - head  (unsigned subtraction):
+            0    1    2    3    4    3    3    3    3    4
+                                ▲ FULL
+                                     ▲ consumer started
+
+   Mask wrap diagram (N=4):
+
+      idx :  0   1   2   3   4   5   6   7   8   9   10  11
+      mask=3
+      slot:  0   1   2   3   0   1   2   3   0   1   2   3
+              \___________/   \___________/   \___________/
+                wrap 1            wrap 2          wrap 3
+
+      Monotonic counter never resets; only the LOW 2 bits matter
+      for slot selection.  Difference (tail-head) stays accurate
+      because BOTH grow at the same rate around 2^32.
+
+   Memory barrier placement on each operation:
+
+      push:    buf[tail&mask] = x          ◀── plain store
+               ──[release fence]──
+               atomic_store(&tail, tail+1) ◀── publication
+
+      pop:     atomic_load(&tail)          ◀── acquire load
+               ──[acquire fence]──
+               x = buf[head&mask]          ◀── plain load
+               atomic_store(&head, head+1) ◀── publication
 ```
 
 ### Part D: ABA Problem — Why It Does Not Apply
@@ -608,6 +696,155 @@ Time  Action          head  tail  buf           Notes
 ...
 
 The ring naturally throttles the producer without any lock.
+```
+
+### Producer/Consumer interleaved timeline with memory barriers (N=4)
+
+```
+   Wall clock ───────────────────────────────────────────────────────▶
+
+   PRODUCER (P):
+     │  buf[0]=A    │ buf[1]=B    │ buf[2]=C    │  (wait, full)        │
+     │ ──[rel]──▶   │ ──[rel]──▶  │ ──[rel]──▶  │                      │
+     │  tail=1       │  tail=2     │  tail=3     │                      │
+     │              │              │              │  buf[0]=E (slot 0    │
+     │              │              │              │  reused since head=2)│
+     │              │              │              │ ──[rel]──▶ tail=5    │
+     │              │              │              │                      │
+                                                                          ▼
+   shared    head:  0   0   0   0    0    1    1    1    2    2    2    2
+   atomic    tail:  0   1   2   3    3    3    3    4    4    4    4    5
+   counts    full:  -   -   -   -    Y    -    -    -    -    -    -    -
+
+   CONSUMER (C):
+                                          ──[acq]──▶ tail
+                                          item=buf[0]=A
+                                          ──[rel]──▶ head=1
+                                                            ──[acq]──▶ tail
+                                                            item=buf[1]=B
+                                                            ──[rel]──▶ head=2
+
+   Synchronizes-with edges:
+     (P stores tail with release) ──synchronizes──▶ (C loads tail with acquire)
+     (C stores head with release) ──synchronizes──▶ (P loads head with acquire)
+
+   Effect: the data write at buf[i&mask] happens-before the consumer
+           reads buf[i&mask] — no torn reads, no use-before-publish.
+```
+
+### Step-by-step trace table (N=4): mixed push/pop
+
+```
+  ┌────┬────────┬──────┬──────┬──────────┬───────────────────────────┐
+  │ t  │ op     │ head │ tail │ slot used│  buf snapshot             │
+  ├────┼────────┼──────┼──────┼──────────┼───────────────────────────┤
+  │ 0  │ init   │  0   │  0   │   -      │ [_,_,_,_]                 │
+  │ 1  │ push A │  0   │  1   │ 1&3=0... │ [A,_,_,_]                 │
+  │    │        │      │      │ wait: 0  │                           │
+  │ 2  │ push B │  0   │  2   │  1       │ [A,B,_,_]                 │
+  │ 3  │ push C │  0   │  3   │  2       │ [A,B,C,_]                 │
+  │ 4  │ push D │  0   │  4   │  3       │ [A,B,C,D]   ▶ FULL        │
+  │ 5  │ push E │  ✗   │  4   │   -      │ [A,B,C,D]   rejected      │
+  │ 6  │ pop  A │  1   │  4   │  0       │ [A,B,C,D]                 │
+  │ 7  │ push E │  1   │  5   │  4&3=0   │ [E,B,C,D]   slot 0 reused │
+  │ 8  │ pop  B │  2   │  5   │  1       │ [E,B,C,D]                 │
+  │ 9  │ push F │  2   │  6   │  5&3=1   │ [E,F,C,D]                 │
+  │ 10 │ pop  C │  3   │  6   │  2       │ [E,F,C,D]                 │
+  └────┴────────┴──────┴──────┴──────────┴───────────────────────────┘
+                                        ▶ size = tail-head = 3
+```
+
+### Mini-Example: N=2 (smallest non-trivial ring)
+
+```
+   N=2, mask=1.  Capacity 2.  Indices grow as 0,1,2,3,...
+
+      head  tail  op        slot=idx&1   buf
+      ----  ----  --------  -----------  -------
+        0     0   init                   [_,_]
+        0     1   push X    slot 0       [X,_]
+        0     2   push Y    slot 1       [X,Y]   FULL (2-0 == N=2)
+        1     2   pop  →X   slot 0       [X,Y]   (X stale, harmless)
+        1     3   push Z    slot 0       [Z,Y]
+        2     3   pop  →Y   slot 1       [Z,Y]
+        3     3   pop  →∅   empty (head==tail)
+
+   Even at N=2, the algorithm holds: monotonic indices keep the
+   tail-head difference correct under unsigned arithmetic.
+```
+
+### Edge Case: consumer racing producer at the boundary
+
+```
+   Scenario: tail and head both near UINT32_MAX.
+
+     uint32 tail = 0xFFFFFFFE   (~ 4.29 billion produced so far)
+     uint32 head = 0xFFFFFFFC   (consumer 2 behind)
+
+     occupancy = (uint32_t)(tail - head) = 2     ← OK so far
+
+   push: tail wraps to 0xFFFFFFFF, then 0x00000000:
+     0xFFFFFFFE → 0xFFFFFFFF → 0x00000000
+
+   Consumer at this instant might observe:
+        head = 0xFFFFFFFC, tail = 0x00000000
+        size = (uint32_t)(0 - 0xFFFFFFFC) = 4   ← still correct ✓
+
+   Why it works:
+     N divides 2^32 (since N is a power of 2).  Modular subtraction
+     in 32-bit unsigned arithmetic is exact mod 2^32, which is an
+     exact multiple of N.  So tail-head correctly counts items as
+     long as you never produce more than 2^32 items without consuming.
+
+   Pathological case (>2^32 unconsumed items):
+     If the producer ever gets 2^32 ahead of the consumer, the
+     occupancy wraps: subtraction reads as 0 (looks empty) when
+     actually the queue is exactly 2^32 items overfull.  In practice
+     this can't happen — we'd have run out of memory long before.
+
+   Race at slot reuse:
+     T1 (P): buf[0]=A, tail++  (publishes 1)
+     T2 (C):    [acq]   tail==1, head==0 → read buf[0]=A
+     T3 (C): head++  (publishes 1)
+     T4 (P): tail==4, head==1 (P observes), still has 3 free slots
+     T5 (P): writes buf[0]=E because (4&3)==0
+     T6 (C): [acq]   tail==5, head==1, reads buf[1]=B  (OK)
+
+     The producer never overwrites slot 0 until the consumer has
+     advanced head past index 0 — that's the (tail-head)==N gate.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Release on the writer's side + acquire on the       │
+│ reader's side is the minimum sync needed: it pins   │
+│ the data writes to "before the count update" in     │
+│ globally-observed memory order.                     │
+└─────────────────────────────────────────────────────┘
+
+### Comparison/Tradeoff Table — concurrency models
+
+```
+  ┌──────────────┬─────────┬──────────┬──────────┬─────────────────────┐
+  │ Model        │ writers │ readers  │ progress │ Notes               │
+  ├──────────────┼─────────┼──────────┼──────────┼─────────────────────┤
+  │ SPSC ring    │   1     │   1      │ wait-free│ this Q.  Fastest    │
+  │              │         │          │ (both)   │ pattern; no atomics │
+  │              │         │          │          │ needed beyond R/A   │
+  │ MPSC ring    │  many   │   1      │ lock-free│ producer CAS on tail│
+  │              │         │          │ (P side) │ (e.g., Disruptor)   │
+  │ SPMC ring    │   1     │  many    │ lock-free│ consumer CAS on head│
+  │ MPMC ring    │  many   │  many    │ lock-free│ Vyukov bounded MPMC │
+  │              │         │          │          │ uses per-slot seq   │
+  │ Mutex queue  │  many   │  many    │ blocking │ simple; OS-dependent│
+  │              │         │          │          │ priority-inversion  │
+  │              │         │          │          │ risk in RT          │
+  │ RCU/seqlock  │   1     │  many    │ wait-free│ for read-mostly,    │
+  │              │ exclusiv│          │ (readers)│ snapshot semantics  │
+  └──────────────┴─────────┴──────────┴──────────┴─────────────────────┘
+
+  When in doubt: use SPSC if you can decompose to that, then add
+  a worker pool downstream.  MPMC is rarely the right starting point.
 ```
 
 ---

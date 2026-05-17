@@ -33,6 +33,47 @@ The QuRT RTOS on the Hexagon DSP manages hundreds of concurrent software timers 
 
 ## 2. Understanding the Problem
 
+### Big-Picture Flow
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              TIMER WHEEL BIG-PICTURE FLOW                    │
+├──────────────────────────────────────────────────────────────┤
+│                                                              │
+│   add_timer(delay,cb) ─┐                                     │
+│                        ▼                                     │
+│              ┌──────────────────┐                            │
+│              │ expiry = now+d   │                            │
+│              │ pick level L     │                            │
+│              │ slot = (e>>shL)  │                            │
+│              │        & maskL   │                            │
+│              └─────────┬────────┘                            │
+│                        ▼                                     │
+│              ┌──────────────────┐                            │
+│              │  buckets[L][s]   │  append node               │
+│              └─────────┬────────┘                            │
+│                                                              │
+│   tick() ─────────────────────────────────────────────┐      │
+│                                                       ▼      │
+│              ┌──────────────────┐    yes   ┌──────────────┐  │
+│              │ now & low_bits   │─────────▶│  CASCADE     │  │
+│              │   == 0 ?         │          │  L+1 -> L    │  │
+│              └─────────┬────────┘          └──────┬───────┘  │
+│                        │ no                       │          │
+│                        ▼                          ▼          │
+│              ┌──────────────────────────────────────────┐    │
+│              │  fire_due(buckets[0][now & mask0])       │    │
+│              └──────────────────────────────────────────┘    │
+└──────────────────────────────────────────────────────────────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ A timer wheel is a hashed scheduler: hash by        │
+│ expiry-bits, fire by tick-clock advance — converts  │
+│ insert from O(log N) heap to O(1) bucket append.    │
+└─────────────────────────────────────────────────────┘
+
 ### Naive Approach: Sorted List
 
 Insert: O(log N) — binary search to find position  
@@ -272,6 +313,166 @@ Cascade trigger:
 ---
 
 ## 4. Approach & Algorithm
+
+### State-Evolution: Buckets + 5-Tick Advance with Cascade
+
+```
+N=8 simple wheel; existing timers shown by expiry value.
+
+Tick=0:
+  bucket[0] -> null
+  bucket[1] -> T(exp=1) -> null
+  bucket[2] -> T(exp=10) -> null      (different lap; lap=1)
+  bucket[3] -> T(exp=3) -> T(exp=11) -> null
+  bucket[4..7] -> null
+                  current_tick=0
+                       │
+   [0][1][2][3][4][5][6][7]
+       ▲
+
+Tick=1: process bucket[1].  T(exp=1) fires.   bucket[1] -> null
+
+Tick=2: process bucket[2].  T(exp=10): 10!=2 KEEP. bucket[2] -> T(exp=10)
+
+Tick=3: process bucket[3].
+        T(exp=3): fire.    T(exp=11): 11!=3 KEEP.
+        bucket[3] -> T(exp=11) -> null
+
+Tick=4: bucket[4] empty.
+
+Tick=5 (would be cascade tick in 2-level wheel):
+        Hierarchical: 5 & 7 != 0 -> no cascade yet.
+        bucket[5] empty.
+
+After 5 ticks:
+  bucket[2] -> T(exp=10)     (fires at tick 10)
+  bucket[3] -> T(exp=11)     (fires at tick 11)
+  others empty
+```
+
+### State-Evolution: Hierarchical Cascade Event
+
+```
+Two-level: L0 size=8, L1 size=8.
+
+Initial (tick=0):
+  L0:  [.][.][.][.][.][.][.][.]
+  L1:  [.][.][T20][.][.][.][.][.]      T20 = Timer(exp=20)
+
+Tick advances 0 -> 7: nothing in L0 to fire.
+
+At tick=8 (L0 wraps; low 3 bits == 0):
+  cascade L1[(8>>3)&7] = L1[1] -> empty -> nothing moves.
+
+At tick=16 (L0 wraps again):
+  cascade L1[(16>>3)&7] = L1[2] = [T20]
+  redistribute:  L0[20 & 7] = L0[4] gets T20
+
+  L0:  [.][.][.][.][T20][.][.][.]
+  L1:  [.][.][.][.][.][.][.][.]
+
+Ticks 17,18,19: bucket scans miss T20 (slot != 4 except 20).
+At tick=20: L0[4] scanned -> T20.expiry==20 -> FIRE.
+```
+
+### Trace Table: 5-Tick Iteration with Cascade
+
+```
+| tick | low3 | cascade?  | L0 slot | fired   | bucket after        |
+|------|------|-----------|---------|---------|---------------------|
+| 1    | 001  | no        | 1       | T1      | L0[1]=[]            |
+| 2    | 010  | no        | 2       | -       | L0[2]=[T10]         |
+| 3    | 011  | no        | 3       | T3      | L0[3]=[T11]         |
+| 4    | 100  | no        | 4       | -       | L0[4]=[]            |
+| 5    | 101  | no        | 5       | -       | L0[5]=[]            |
+| 8    | 000  | yes(L1[1])| 0       | -       | none cascaded       |
+| 16   | 000  | yes(L1[2])| 0       | -       | T20 -> L0[4]        |
+| 20   | 100  | no        | 4       | T20     | L0[4]=[]            |
+```
+
+### Sequence/Timeline: Tick Stream -> Bucket -> Callback
+
+```
+HW IRQ: ▏  ▏  ▏  ▏  ▏  ▏  ▏  ▏  ▏  ▏  ▏  ▏ ...
+tick:   1  2  3  4  5  6  7  8  9 10 11 12 ...
+        │  │  │  │  │  │  │  │  │  │  │  │
+        ▼  ▼  ▼  ▼  ▼  ▼  ▼  ▼  ▼  ▼  ▼  ▼
+       b1 b2 b3 b4 b5 b6 b7 b0 b1 b2 b3 b4    (slot = tick & 7)
+        │     │           CAS    │  │
+        ▼     ▼            │     ▼  ▼
+      cb_T1 cb_T3       (no fires) cb_T10 cb_T11
+
+CAS = cascade trigger at tick=8
+```
+
+### Sequence/Timeline: Cascade Event Timeline
+
+```
+   t=0      t=8                   t=16                  t=20
+   │        │                     │                     │
+   ●────────●─────────────────────●─────────────────────●
+   │        │                     │                     │
+  add       cascade fires         cascade fires         T20 callback
+  T20       L1[1] (empty);        L1[2] -> L0[4];       invoked
+  -> L1[2]  no movement           T20 moves to L0
+```
+
+### Mini-Example: One Insert + Two Ticks
+
+```
+N=8, current_tick=2.
+add_timer(delay=2, cb): expiry=4, slot=4&7=4. bucket[4]=[T(exp=4)]
+
+tick():
+  current_tick=3, slot=3, bucket[3] empty -> nothing.
+tick():
+  current_tick=4, slot=4. T(exp=4)==4 -> FIRE cb. bucket[4]=[].
+```
+
+### Edge Case: Delay Exceeds Wheel Range (Cascade Required)
+
+```
+Single-level wheel N=8: insert delay=20 at tick=0.
+  Naive: slot = 20 & 7 = 4.
+  Hazard: bucket[4] visited at ticks 4, 12, 20, 28, ...
+  At tick=4: T.expiry=20 != 4 -> KEEP (correct).
+  At tick=12: != 12 -> KEEP.
+  At tick=20: == 20 -> FIRE.
+
+Hierarchical wheel: detect delta > L0_SIZE -> insert into L1.
+  expiry=20, delta=20 > 8 -> L1[(20>>3) & 7] = L1[2].
+  At tick=16 (next L0 wrap touching L1[2]): cascade T20 down to L0[4].
+  At tick=20: FIRE.
+
+Without cascade: timer either re-checked many laps (O(L) wasted scans) or
+   missed entirely if simple wheel doesn't carry expiry comparison.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Cascade is amortized O(1) per timer: each timer     │
+│ migrates between levels at most O(L) times across   │
+│ its entire lifetime, regardless of insertion delay. │
+└─────────────────────────────────────────────────────┘
+
+### Comparison Table: Timer Data Structures
+
+```
+| Structure          | Insert    | Tick(empty) | Tick(k fire) | Notes      |
+|--------------------|-----------|-------------|--------------|------------|
+| Sorted linked list | O(N)      | O(1)        | O(k)         | bad insert |
+| Sorted array/heap  | O(log N)  | O(1)        | O(k log N)   | classic PQ |
+| Simple wheel       | O(1)      | O(1) avg    | O(k+b)       | bounded T  |
+| Hierarchical wheel | O(1)      | O(1) avg    | O(k+m)       | Linux 5lvl |
+```
+
+Tradeoffs:
+- Heap: simple, generic; log-factor hurts at thousands of timers/sec
+- Simple wheel: needs a-priori bound on max delay; wraps for longer waits
+- Hierarchical: handles arbitrary delays at constant amortized cost
+- Sorted list: only viable for tiny N (< 10) due to O(N) insert
+
+## 4. Approach & Algorithm (continued)
 
 ```
 SIMPLE TIMER WHEEL:

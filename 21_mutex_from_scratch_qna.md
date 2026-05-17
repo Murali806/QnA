@@ -35,6 +35,51 @@ The QuRT RTOS on Qualcomm DSPs uses `qurt_mutex_t` and `qurt_rmutex_t` extensive
 
 ## 2. Understanding the Problem
 
+### Big-Picture Flow
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                   MUTEX BIG-PICTURE FLOW                     │
+├─────────────────────────────────────────────────────────────┤
+│                                                              │
+│   Thread T ──▶ mutex_lock(m)                                 │
+│                    │                                         │
+│                    ▼                                         │
+│             ┌──────────────┐    success    ┌──────────────┐  │
+│             │ CAS(0 -> 1)  │──────────────▶│  ACQUIRE     │  │
+│             │  on m.state  │               │  fence       │  │
+│             └──────┬───────┘               └──────┬───────┘  │
+│                    │ fail                         │          │
+│                    ▼                              ▼          │
+│             ┌──────────────┐               ┌──────────────┐  │
+│             │ spin / yield │               │  CRITICAL    │  │
+│             │ / sleep wait │               │  SECTION     │  │
+│             └──────┬───────┘               └──────┬───────┘  │
+│                    │                              │          │
+│                    └──────retry─────────┐         ▼          │
+│                                         │  mutex_unlock(m)   │
+│                                         │         │          │
+│                                         │         ▼          │
+│                                         │  ┌──────────────┐  │
+│                                         │  │  RELEASE     │  │
+│                                         │  │  store 0     │  │
+│                                         │  └──────┬───────┘  │
+│                                         │         │          │
+│                                         └─────────┘          │
+│                                                              │
+│  Layered view:                                               │
+│    qurt_rmutex_lock ──▶ qurt_mutex_lock ──▶ atomic CAS HW    │
+│       (recursion)         (sleep+PI)         (LDXR/STXR)     │
+└─────────────────────────────────────────────────────────────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ A mutex is just an atomic 0/1 flag plus a memory    │
+│ ordering contract — release on unlock pairs with    │
+│ acquire on lock to publish all CS writes globally.  │
+└─────────────────────────────────────────────────────┘
+
 ### What is a Mutex?
 
 A mutex is a flag that at most one thread can "hold" at a time. The invariant:
@@ -273,6 +318,188 @@ between "flag[i]=true" and "turn=..." in practice.
 ---
 
 ## 4. Approach & Algorithm
+
+### CAS-Loop State Machine (Spinlock)
+
+```
+            ┌──────────────────────────────────────┐
+            │            START                     │
+            └──────────────┬───────────────────────┘
+                           ▼
+                   ┌───────────────┐
+                   │ load expected │
+                   │   = 0         │
+                   └──────┬────────┘
+                          ▼
+             ┌─────────────────────────┐
+             │  CAS(state, 0, 1)       │
+             │  acquire on success     │
+             └────────┬───────────┬────┘
+              success │           │ fail
+                      ▼           ▼
+             ┌─────────────┐   ┌──────────────┐
+             │ ENTER CS    │   │ cpu_relax /  │
+             │ (return)    │   │ pause/yield  │
+             └──────┬──────┘   └──────┬───────┘
+                    ▼                 ▼
+             ┌─────────────┐   ┌──────────────┐
+             │ work...     │   │ TTAS spin:   │
+             │             │   │ load(state)  │
+             └──────┬──────┘   │ until == 0   │
+                    ▼          └──────┬───────┘
+             ┌─────────────┐          │
+             │ release     │          │
+             │ store 0     │          ▼
+             └──────┬──────┘   (loop back to CAS)
+                    ▼
+                  EXIT
+```
+
+### Sleep-Mutex Queue Across 3 Contending Threads
+
+```
+Time   T1            T2            T3            state   wait_q
+----   -----------   -----------   -----------   -----   ----------
+ 0     lock OK                                   1       []
+ 1     work          lock fail     lock fail     1       []
+ 2     work          sleep_yield   sleep_yield   1       [T2,T3]
+ 3     unlock                                    0       [T2,T3]
+ 4                   wake+CAS OK                 1       [T3]
+ 5                   work          (sleeping)    1       [T3]
+ 6                   unlock                      0       [T3]
+ 7                                 wake+CAS OK   1       []
+ 8                                 work          1       []
+ 9                                 unlock        0       []
+
+Layout (conceptual FIFO queue protecting starvation-freedom):
+
+  state=1  HEAD->[T2]<->[T3]<-TAIL    (waiters in arrival order)
+  unlock pops HEAD, wakes T2, T2 retries CAS, succeeds.
+```
+
+### Recursive Mutex Owner+Depth Across Nested Locks
+
+```
+Initial   : { owner=0,    depth=0 }
+T1 lock   : { owner=T1,   depth=1 }     CAS path
+T1 lock   : { owner=T1,   depth=2 }     fast path (owner==me)
+T1 lock   : { owner=T1,   depth=3 }     fast path
+T1 unlock : { owner=T1,   depth=2 }     just decrement
+T1 unlock : { owner=T1,   depth=1 }     just decrement
+T1 unlock : { owner=0,    depth=0 }     full release; wake waiters
+
+  ┌──────────────┐
+  │ owner: T1    │   (atomic)
+  │ depth: N     │   (only owner writes — no atomic needed)
+  │ base: spin   │   (held while depth >= 1)
+  └──────────────┘
+```
+
+### Trace Table: Spinlock CAS Iterations Under Contention
+
+```
+| iter | actor | op                  | state_in | state_out | result |
+|------|-------|---------------------|----------|-----------|--------|
+| 1    | T1    | CAS(0,1)            | 0        | 1         | win    |
+| 2    | T2    | CAS(0,1)            | 1        | 1         | fail   |
+| 3    | T2    | pause; load==1      | 1        | 1         | spin   |
+| 4    | T2    | CAS(0,1)            | 1        | 1         | fail   |
+| 5    | T1    | release store 0     | 1        | 0         | ok     |
+| 6    | T2    | load==0; CAS(0,1)   | 0        | 1         | win    |
+| 7    | T2    | release store 0     | 1        | 0         | ok     |
+```
+
+### Mini-Example: Try-Lock Failure Path
+
+```
+Cache: state=1 (held by T1)
+T2 calls spinlock_try_lock(m):
+  expected=0
+  CAS(state=1, expected=0, new=1)
+    actual = 1, expected = 0  ->  not equal -> FAIL
+    expected updated to 1 (irrelevant, we discard)
+  return false
+T2 immediately handles failure (e.g., skip work, retry later)
+No spinning, no syscall — bounded latency.
+```
+
+### Edge Case: Holder Descheduled, Priority Inversion
+
+```
+Threads:  L=low(holds m), M=medium(no lock), H=high(needs m)
+
+Time  CPU  Event
+ 0    L    L acquires m
+ 1    L    L runs CS
+ 2    -    L preempted off-CPU by scheduler
+ 3    H    H wakes, calls mutex_lock(m), blocks on m
+ 4    M    M wakes (no lock needed) -> runs because L scheduled out
+ 5    M    M loops on CPU; H still blocked, L still blocked behind M
+ ...  M    inversion: M effectively at priority of H
+10    M    M finishes
+11    L    L resumes, finishes CS, unlocks m
+12    H    H acquires, runs
+
+Resolution (priority inheritance):
+  Step 3: scheduler boosts L to H's priority while H waits on m.
+  Step 4: L runs (preempts M), finishes CS quickly.
+  Step 5: H unblocks, runs at its real priority.
+```
+
+### Sequence/Timeline: 2 Threads Racing for Spinlock (CAS Attempts)
+
+```
+   T1 │CAS─OK│ work ── work ── work ──REL│
+      ▼      ▼                          ▼
+  ────●──────●──────────────────────────●─────────────▶ time
+                        ▲     ▲     ▲   ▲      ▲
+                    CAS-X CAS-X CAS-X CAS-OK   REL
+                        │     │     │     │      │
+   T2 │spin──spin──spin──spin──CAS─OK│ work ──REL│
+
+Legend: CAS-OK = won; CAS-X = lost; REL = release store 0
+```
+
+### Sequence/Timeline: Priority Inversion vs. Inheritance
+
+```
+Priority inversion (no PI):
+  L: ##CS#####################done#
+  M:        MMMMMMMMMMMMMMMM
+  H:    H?......(blocked on m)......H!
+                                    ^ H finally runs (very late)
+
+With priority inheritance:
+  L: ##CS#####done#
+  M:        ......(preempted)......MMMM
+  H:    H?..H! (acquires after L's brief boosted run)
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Priority inversion is solved by inheritance:        │
+│ the holder temporarily borrows the waiter's         │
+│ priority so mid-priority threads cannot starve it.  │
+└─────────────────────────────────────────────────────┘
+
+### Comparison Table: Lock Variants
+
+```
+| Variant    | Wait     | Fairness | Cache Traffic | Best For        |
+|------------|----------|----------|---------------|-----------------|
+| Spinlock   | busy     | none     | O(N^2)        | <100 ns CS      |
+| Sleeping   | block OS | depends  | O(1)          | long CS         |
+| Ticket     | busy     | FIFO     | O(N^2)        | fairness req    |
+| MCS        | busy     | FIFO     | O(N) /local   | many cores      |
+```
+
+Tradeoffs:
+- Spinlock: lowest single-thread latency; pathological under contention
+- Sleeping mutex: scheduler overhead; ideal for >1us critical sections
+- Ticket lock: FIFO via per-thread ticket counter; still global cache line
+- MCS: each thread spins on its own cache line; scales to dozens of cores
+
+## 4. Approach & Algorithm (continued)
 
 ```
 SPINLOCK MUTEX:

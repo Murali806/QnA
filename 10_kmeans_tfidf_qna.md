@@ -75,6 +75,85 @@ After clustering with K=3:
 
 ---
 
+### Big-Picture Flow — Online K-Means TF-IDF Per-Visit Pipeline
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│              ONLINE K-MEANS WITH TF-IDF — PER-VISIT FLOW               │
+└────────────────────────────────────────────────────────────────────────┘
+
+   ┌──────────────────────────┐
+   │ INPUT: WiFi scan v[D]    │
+   │ (binary AP-presence vec) │
+   └────────────┬─────────────┘
+                │
+                ▼
+   ┌──────────────────────────┐
+   │ UPDATE TF-IDF stats:     │
+   │  for i where v[i]=1:     │
+   │    df[i] += 1            │
+   │  N += 1                  │
+   └────────────┬─────────────┘
+                │
+                ▼
+   ┌──────────────────────────┐    ┌──────────────────────────┐
+   │ n_clusters < K?          │ Y─▶│ SEED new cluster:        │
+   │                          │    │  centroids.append(v)     │
+   │                          │    │  counts.append(1)        │
+   │                          │    │  n_clusters += 1         │
+   └─────────┬────────────────┘    └────────────┬─────────────┘
+             │ N                                │
+             ▼                                  │
+   ┌──────────────────────────┐                 │
+   │ APPLY TF-IDF to v        │                 │
+   │ v_w[i] = v[i] * IDF(i)   │                 │
+   └────────────┬─────────────┘                 │
+                │                               │
+                ▼                               │
+   ┌──────────────────────────┐                 │
+   │ ASSIGN to nearest:       │                 │
+   │ for k in 0..K:           │                 │
+   │  c_w = TFIDF(centroid[k])│                 │
+   │  sim = cos(v_w, c_w)     │                 │
+   │ best_k = argmax sim      │                 │
+   └────────────┬─────────────┘                 │
+                │                               │
+                ▼                               │
+   ┌──────────────────────────┐                 │
+   │ UPDATE centroid (online):│                 │
+   │ n = counts[best_k]       │                 │
+   │ c[i] = (c[i]*n + v[i])   │                 │
+   │        / (n+1)           │                 │
+   │ counts[best_k] += 1      │                 │
+   └────────────┬─────────────┘                 │
+                │                               │
+                └─────────────┬─────────────────┘
+                              ▼
+                ┌──────────────────────────┐
+                │ MERGE PASS:              │  ◀── may iterate
+                │ for each pair (i,j):     │
+                │   if cos(c_i, c_j) > τ:  │
+                │     merge, n_clusters−−  │
+                └────────────┬─────────────┘
+                             │
+                             ▼
+                ┌──────────────────────────┐
+                │ OUTPUT: cluster id +     │
+                │ ranked top-K by visits   │
+                └──────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ TF-IDF demotes ubiquitous APs (visible everywhere)  │
+│ and amplifies discriminative APs. Without it, your  │
+│ neighbor's router makes Home and Work look similar. │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
 ## 3. TF-IDF Weighting
 
 ### 3a. Why raw features mislead the distance metric
@@ -365,6 +444,103 @@ Final state after 5 visits:
   Output after sort_by_count():
     rank 0: C0 (visits=3)  → "Most visited place = Home"
     rank 1: C1 (visits=2)  → "Second most visited = Work"
+```
+
+### State-Evolution: Centroid Positions on 2D Scatter Across 3 Iterations
+
+For visualization, project the high-dim centroid onto 2 features
+(AP_1+AP_2 signal sum on x-axis, AP_3+AP_4 on y-axis).
+Visits: V1=Home(1,1,1,1), V2=Work(0,0,1,1), V3=Home(1,1,1,0), V4=Work(0,0,0,1), V5=Home(1,1,1,1).
+
+```
+ITERATION 1: After V1, V2 (seeding)
+
+  y = AP_3+AP_4 sum
+  2.0 │       ★ V2/C1 (0,0,1,1) → (0, 2)
+      │       ↑
+  1.5 │       │
+      │       │
+  1.0 │                              ★ V1/C0 (1,1,1,1) → (2, 2)
+      │                              ↑
+  0.5 │                              │
+      │                              │
+  0.0 │
+      └────────────────────────────────────────▶ x = AP_1+AP_2 sum
+      0.0       1.0       2.0
+
+  C0=(2.0, 2.0) n=1   ▲ Home seed
+  C1=(0.0, 2.0) n=1   ▲ Work seed
+```
+
+```
+ITERATION 2: After V3 (Home noisy, AP_4 missed)
+
+  V3 = (1,1,1,0) → projection (2.0, 1.0)
+  Cosine to C0=(2,2): closer (~0.95)
+  Cosine to C1=(0,2): far (~0.45)
+  → assign to C0; update:  C0_new = ((2,2)+(2,1))/2 = (2.0, 1.5)
+
+  y
+  2.0 │       ★ C1 (0,2)
+      │
+  1.5 │                              ◆ C0' (2.0, 1.5)  ← shifted DOWN
+      │                              │ from (2,2)→(2,1.5)
+  1.0 │                              ✗ V3 (2,1)
+      │                              │
+  0.5 │
+      │
+  0.0 │
+      └────────────────────────────────────────▶ x
+      0.0       1.0       2.0
+
+  C0=(2.0, 1.5) n=2   centroid pulled toward V3
+  C1=(0.0, 2.0) n=1   unchanged
+```
+
+```
+ITERATION 3: After V4 (Work, only AP_4)
+
+  V4 = (0,0,0,1) → projection (0.0, 1.0)
+  Cosine to C0=(2,1.5): far (~0.55)
+  Cosine to C1=(0,2):   closer (~0.71)
+  → assign to C1; update: C1_new = ((0,2)+(0,1))/2 = (0.0, 1.5)
+
+  y
+  2.0 │
+      │
+  1.5 │ ◆ C1' (0,1.5)             ◆ C0  (2.0, 1.5)
+      │ │                         (unchanged this step)
+  1.0 │ ✗ V4 (0,1)                ✗ V3 (2,1)
+      │
+  0.5 │
+      │
+  0.0 │
+      └────────────────────────────────────────▶ x
+      0.0       1.0       2.0
+
+  C0=(2.0, 1.5) n=2   Home cluster
+  C1=(0.0, 1.5) n=2   Work cluster
+  → centroids drift toward true cluster centers as more data arrives.
+```
+
+### Step-by-Step Trace Table — Visit-by-Visit Cluster State
+
+| Visit | v (raw)         | Action      | C0 centroid (raw)           | C0 n | C1 centroid (raw)         | C1 n | df[]            | N |
+|-------|-----------------|-------------|------------------------------|------|----------------------------|------|------------------|---|
+| 1     | [1,1,1,1]       | seed C0     | [1.000,1.000,1.000,1.000]    | 1    | (none)                     | 0    | [1,1,1,1]        | 1 |
+| 2     | [0,0,1,1]       | seed C1     | [1.000,1.000,1.000,1.000]    | 1    | [0.000,0.000,1.000,1.000]  | 1    | [1,1,2,2]        | 2 |
+| 3     | [1,1,1,0]       | assign C0   | [1.000,1.000,1.000,0.500]    | 2    | [0.000,0.000,1.000,1.000]  | 1    | [2,2,3,2]        | 3 |
+| 4     | [0,0,0,1]       | assign C1   | [1.000,1.000,1.000,0.500]    | 2    | [0.000,0.000,0.500,1.000]  | 2    | [2,2,3,3]        | 4 |
+| 5     | [1,1,1,1]       | assign C0   | [1.000,1.000,1.000,0.667]    | 3    | [0.000,0.000,0.500,1.000]  | 2    | [3,3,4,4]        | 5 |
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Online weighted-mean update is mathematically       │
+│ identical to batch mean — c_new = (c·n + v)/(n+1)   │
+│ — but uses O(D) memory regardless of visit count.   │
+│ This is what makes the algorithm fit on a DSP.      │
+└─────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -847,6 +1023,52 @@ VISIT 3: v3=[0,0,1,1]
 LESSON: K must be large enough. K=3 would give clean separation.
 ```
 
+### Mini-Example — Two Visits, Identical Locations With Slight Noise
+
+```
+K=2, D=4, MERGE_THRESHOLD=0.95
+
+V1: [1, 1, 0, 0]   (Home)
+V2: [1, 1, 0, 0]   (Home, same scan exactly)
+
+Step 1 (V1):  seed C0 = [1,1,0,0],  n=1
+              df=[1,1,0,0], N=1
+Step 2 (V2):  seed C1 = [1,1,0,0],  n=1
+              df=[2,2,0,0], N=2
+
+Now check merge:
+  IDF(AP_1) = ln(2/2) = 0
+  IDF(AP_2) = ln(2/2) = 0
+  Both centroids reweighted to [0,0,0,0] → cosine undefined → NO MERGE
+
+Outcome: We have TWO clusters that are clearly the same place,
+but TF-IDF cannot distinguish them yet (no diversity in the data).
+
+Step 3 (V3 = [0,0,1,1] hypothetical):
+  df=[2,2,1,1], N=3
+  IDF(AP_1)=ln(3/2)=0.405, IDF(AP_3)=ln(3/1)=1.099
+
+  Now C0_w = [0.405, 0.405, 0, 0]
+       C1_w = [0.405, 0.405, 0, 0]
+  cos(C0_w, C1_w) = 1.0 > 0.95 → MERGE!
+
+  Merged C0 = (C0*1 + C1*1)/2 = [1, 1, 0, 0]; counts = 2
+
+Lesson: merges only become possible once IDF develops discriminative
+power, i.e., after sufficient diversity is observed.
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Merge decisions are deferred — early in the stream  │
+│ all IDFs are 0 or undefined, so duplicate clusters  │
+│ persist until the first "different place" arrives   │
+│ to break the symmetry. This is acceptable because   │
+│ early-stream errors are rare events.                │
+└─────────────────────────────────────────────────────┘
+```
+
 ---
 
 ## 9. Complexity Analysis
@@ -880,6 +1102,65 @@ IDF recomputation:
 ---
 
 ## 10. Follow-up / Optimization
+
+### Comparison: K-Means vs DBSCAN vs Hierarchical vs GMM vs Mean-Shift
+
+| Property                | K-Means (this)   | DBSCAN              | Hierarchical (HAC)| GMM (EM)           | Mean-Shift         |
+|-------------------------|------------------|----------------------|-------------------|--------------------|--------------------|
+| Cluster count           | fixed K          | auto (density-based) | tree, cut at any K| fixed K            | auto (modes)       |
+| Cluster shape           | spherical (cosine here) | arbitrary       | depends on linkage| ellipsoidal Gauss  | arbitrary          |
+| Online / streaming      | YES (this code)  | hard (offline-friendly) | NO            | YES (online EM)    | NO (kernel scan)   |
+| Outlier handling        | poor (forced)    | excellent (noise pts)| poor              | poor               | medium             |
+| Scaling N visits        | O(NKD) per visit | O(N²) build          | O(N² log N)       | O(NKD) per iter    | O(N²) per iter     |
+| Memory                  | O(KD)            | O(N)                 | O(N²) dist matrix | O(KD)              | O(N)               |
+| Tunables                | K, init, dist    | eps, min_pts         | linkage, threshold| K, covariance type | bandwidth          |
+| WiFi fingerprint fit    | excellent        | overkill (small N)   | costly            | needs more data    | offline only       |
+| Used in (production)    | this geofence    | satellite anomaly    | bioinformatics    | speech/audio mixture | image segmentation |
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ DBSCAN finds shape — but needs all points in RAM.   │
+│ K-means is incrementalizable — perfect for an       │
+│ always-on DSP with KB-scale memory budget.          │
+└─────────────────────────────────────────────────────┘
+```
+
+### Edge Case: Cluster Drift From Slow Centroid Migration
+
+```
+Scenario: user moves house. Old "Home" coordinates slowly become invalid.
+
+  V1..V100: Home_old, all at fingerprint A → centroid C0 stable at A.
+  V101: Home_new (different APs). Cosine to C0 is ~0 → tries to seed.
+       But all K slots are full → assigned to C0 with wrong location data!
+
+  Update: C0 = (C0 * 100 + V101) / 101 → C0 barely shifts (1% influence).
+  V102..V120: more Home_new visits → each contributes 1/(n+1) shift.
+            After 20 new visits among 100 old: centroid is at
+            ~83% old + ~17% new. Cosine to a fresh Home_new visit
+            is now in the 0.4-0.6 range — neither matches well.
+
+  Result: misclassification of new home as "unknown" or wrong cluster.
+
+Production fixes:
+  1. Visit-count cap: counts[k] = min(counts[k], COUNT_CAP).
+       Once n hits cap, each new visit weights as 1/(CAP+1) — much
+       larger than 1/100. Centroid responds to drift in O(CAP) visits.
+
+  2. Time-decay weighting:
+       C_new = (1-α) * C_old + α * v   for fixed α (e.g., 0.05)
+       Equivalent to exponential moving average.
+       Old visits "forgotten" with half-life ln(2)/α visits.
+
+  3. Periodic prune-and-reseed:
+       Every M visits, scan clusters and replace any whose last-update
+       timestamp > T with the most recent unassigned visit as seed.
+
+The behavioral_geofence code uses approach #1 (visit-count cap = 1000),
+which gives ~1000-visit "memory horizon" — enough for stable places,
+short enough to follow location changes within a few weeks.
+```
 
 ### Q: How does the production code handle the "no matching cluster" case?
 

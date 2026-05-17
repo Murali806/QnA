@@ -33,6 +33,39 @@ hash_table_delete(table, key)                → remove entry by key
 
 ## 2. Understanding the Problem
 
+### Big-Picture Flow
+
+```
+┌───────────────────────────────────────────────────────────┐
+│           HASH TABLE (DJB2 + CHAINING) FLOW               │
+├───────────────────────────────────────────────────────────┤
+│                                                           │
+│   key (string) ─▶┌────────────────┐                       │
+│                  │ DJB2 hash loop │                       │
+│                  │ h = h*33 + c   │                       │
+│                  └───────┬────────┘                       │
+│                          ▼                                │
+│                  ┌────────────────┐                       │
+│                  │ idx = h & mask │                       │
+│                  └───────┬────────┘                       │
+│                          ▼                                │
+│   bucket[idx] ─▶ [k1,v1] ─▶ [k2,v2] ─▶ ... ─▶ null        │
+│                          │       walk chain               │
+│                          ▼                                │
+│   strcmp match? ──yes──▶ return / update value            │
+│        │ no                                               │
+│        ▼                                                  │
+│   prepend new node (insert)        load > 0.75 ─▶ resize  │
+└───────────────────────────────────────────────────────────┘
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Hash table = (cheap index from key) + (chain walk   │
+│ for resolution). DJB2's quality keeps chains short  │
+│ so the chain walk is the no-op fast path.           │
+└─────────────────────────────────────────────────────┘
+
 ### What is a Hash Table?
 
 A hash table gives O(1) average-case insert, lookup, and delete by using a **hash function** to map each key to an **array index** (bucket). When two keys map to the same bucket, a **collision** occurs and must be handled.
@@ -238,6 +271,148 @@ Old bucket array is freed; table pointer updated to new array.
 ---
 
 ## 4. Approach and Algorithm
+
+### State Evolution: 5 Inserts Across Buckets
+
+Use 4 buckets and assume DJB2(key) % 4 yields the slots in column "h%4".
+
+```
+| step | key | h%4 | action          | resulting state                  |
+|------|-----|-----|-----------------|----------------------------------|
+| 1    | abc | 3   | new -> prepend  | b3: abc->null                    |
+| 2    | def | 2   | new -> prepend  | b2: def->null                    |
+| 3    | ghi | 3   | new (collide)   | b3: ghi->abc->null               |
+| 4    | jkl | 0   | new -> prepend  | b0: jkl->null                    |
+| 5    | abc | 3   | dup -> update   | b3: ghi->abc(99)->null           |
+```
+
+State diagram of buckets across 5 inserts:
+
+```
+After step 1:           After step 2:
+  bucket[0] -> null       bucket[0] -> null
+  bucket[1] -> null       bucket[1] -> null
+  bucket[2] -> null       bucket[2] -> def
+  bucket[3] -> abc        bucket[3] -> abc
+
+After step 3:           After step 4:
+  bucket[0] -> null       bucket[0] -> jkl
+  bucket[1] -> null       bucket[1] -> null
+  bucket[2] -> def        bucket[2] -> def
+  bucket[3] -> ghi->abc   bucket[3] -> ghi->abc
+
+After step 5 (update):
+  bucket[0] -> jkl
+  bucket[1] -> null
+  bucket[2] -> def
+  bucket[3] -> ghi -> abc(value updated 42->99)
+```
+
+### Chain Growth & Collision Handling
+
+```
+Visualize chain growth in bucket[3] as new colliding keys arrive:
+
+  empty  : bucket[3] -> null
+  +abc   : bucket[3] -> [abc,42] -> null
+  +ghi   : bucket[3] -> [ghi,5]  -> [abc,42] -> null   (head insert)
+  +pqr   : bucket[3] -> [pqr,1]  -> [ghi,5]  -> [abc,42] -> null
+  +stu   : bucket[3] -> [stu,9]  -> [pqr,1]  -> [ghi,5] -> [abc,42] -> null
+
+Lookup on a chain of length L: up to L strcmp() calls.
+Expected L = alpha = n/m (Poisson model under uniform hash).
+```
+
+### Trace Table: Insert Iteration
+
+```
+| op           | idx | walk steps                  | mutation             |
+|--------------|-----|-----------------------------|----------------------|
+| ins(abc,42)  | 3   | head=null                   | b3.head = abc(42)    |
+| ins(def,7)   | 2   | head=null                   | b2.head = def(7)     |
+| ins(ghi,5)   | 3   | abc -> != ghi, end=null     | prepend ghi(5)       |
+| ins(jkl,11)  | 0   | head=null                   | b0.head = jkl(11)    |
+| ins(abc,99)  | 3   | ghi != abc; abc == abc      | abc.value = 99       |
+```
+
+### Sequence/Timeline: Find Walk
+
+```
+find("abc") with bucket[3] = ghi -> abc -> null
+
+  hash(abc) ──▶ idx=3 ──▶ load bucket[3] head = ghi
+  cmp(ghi,abc)?  no  ──▶ next = abc
+  cmp(abc,abc)?  yes ──▶ return value 99
+
+Time: O(L) where L = chain length at idx.
+```
+
+### Mini-Example: Find Followed by Delete
+
+```
+State: bucket[1] = [k1,A] -> [k2,B] -> [k3,C] -> null
+
+find(k2): idx=1; ghi-walk: k1 != k2 -> k2 == k2 -> return B.
+
+delete(k2):
+  prev=null, cur=k1; k1 != k2  -> prev=k1, cur=k2
+  k2 == k2 -> prev.next = cur.next (k3)
+  free(k2 node)
+
+After: bucket[1] = [k1,A] -> [k3,C] -> null
+```
+
+### Edge Case: Load Factor Exceeds Threshold -> Resize
+
+```
+Pre-resize:
+  m=4 buckets, n=4 entries, alpha = 4/4 = 1.0  >  0.75
+  bucket[0]=jkl  bucket[2]=def  bucket[3]=ghi -> abc
+
+Trigger inside insert():
+  if (alpha > 0.75) resize(2*m)
+
+Resize(8):
+  allocate new array of 8 nulls
+  for each bucket b in [0..3]:
+    for each node n in chain b:
+      idx_new = djb2(n.key) % 8
+      n.next = new[idx_new]
+      new[idx_new] = n           (re-link, no malloc)
+  free(old array)
+
+Post-resize:
+  m=8, alpha = 4/8 = 0.5
+  Chains are at most 1 long for our 4 keys.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Resize cost (O(n)) amortizes to O(1) per insert     │
+│ via geometric doubling — same argument as a vector  │
+│ growing capacity 1->2->4->8->...                    │
+└─────────────────────────────────────────────────────┘
+
+### Comparison Table: Hash Functions
+
+```
+| Hash       | Speed  | Quality   | Hardware  | Use Case             |
+|------------|--------|-----------|-----------|----------------------|
+| DJB2       | fast   | good      | none      | strings, simple code |
+| FNV-1a     | fast   | good      | none      | logs, tokenization   |
+| MurmurHash3| medium | excellent | none      | general-purpose      |
+| xxHash     | fast   | excellent | optional  | bulk hashing         |
+| CRC32C     | fast   | medium    | SSE4.2    | checksums            |
+```
+
+Tradeoffs:
+- DJB2: tiny code, hashable everywhere; weaker on adversarial keys
+- FNV-1a: similar code size, slightly better avalanche (Q43 covers it)
+- MurmurHash3: best non-crypto distribution; small extra code (Q44)
+- DJB2 is the right choice in safety-critical boot code (DTBExtnLib)
+  where key set is friendly and code size matters
+
+## 4. Approach and Algorithm (continued)
 
 ### Data Structures
 

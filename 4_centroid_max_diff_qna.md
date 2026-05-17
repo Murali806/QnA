@@ -109,6 +109,67 @@ A single scalar threshold ε is easy to tune and guarantees **no cluster has
 moved more than ε in any dimension**. If any element changes more than ε, at
 least one cluster is still shifting and we need another iteration.
 
+### Big-Picture Flow
+
+```
+   ┌──────────────────┐    ┌────────────────────────┐    ┌──────────────┐
+   │  Inputs          │    │  for i in 0..k-1:      │    │  max_val     │
+   │  newC[k][dims]   │───▶│   for j in 0..dims-1:  │───▶│  (single     │
+   │  C   [k][dims]   │    │     d = |newC-C|       │    │   float)     │
+   │  max_val = 0.0   │    │     if d > max_val:    │    │              │
+   │                  │    │       max_val = d      │    │              │
+   └──────────────────┘    └────────────────────────┘    └──────┬───────┘
+                                                                │
+                                                                ▼
+                                              ┌────────────────────────┐
+                                              │ caller: max_val < ε ?  │
+                                              │   ✓ → CONVERGED        │
+                                              │   ✗ → another iteration│
+                                              └────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ A scalar L∞ (Chebyshev) bound is a STRONGER         │
+│ convergence test than per-axis L∞: if max element   │
+│ moved < ε, the Euclidean displacement is bounded by │
+│ ε·sqrt(dims) without computing any sqrt.            │
+└─────────────────────────────────────────────────────┘
+```
+
+### State-Evolution Snapshots — running max during scan
+
+```
+Stream of |diffs| in row-major order: 0.1, 0.2, 0.5, 0.1, 0.2, 0.2
+
+t0: max_val=0.0   t1: see 0.1     t2: see 0.2     t3: see 0.5
+                  0.1>0.0 ✓       0.2>0.1 ✓       0.5>0.2 ✓
+[max=0.0]         [max=0.1]       [max=0.2]       [max=0.5] ★
+
+      ─update→         ─update→         ─update→         ─keep→
+
+t4: see 0.1       t5: see 0.2     t6: see 0.2
+0.1>0.5 ✗         0.2>0.5 ✗       0.2>0.5 ✗
+[max=0.5]         [max=0.5]       [max=0.5] = final result
+```
+
+### Step-by-Step Iteration Trace Table
+
+```
+┌──────┬───┬───┬───────────┬──────────┬──────────┬───────────┬──────────┐
+│ iter │ i │ j │ newC[i,j] │ C[i,j]   │ |diff|   │ max_val   │ updated? │
+├──────┼───┼───┼───────────┼──────────┼──────────┼───────────┼──────────┤
+│  1   │ 0 │ 0 │ 1.0       │ 1.1      │ 0.1      │ 0.1       │   ✓      │
+│  2   │ 0 │ 1 │ 2.0       │ 1.8      │ 0.2      │ 0.2       │   ✓      │
+│  3   │ 0 │ 2 │ 3.0       │ 3.5      │ 0.5      │ 0.5  ★    │   ✓      │
+│  4   │ 1 │ 0 │ 4.0       │ 3.9      │ 0.1      │ 0.5       │   ✗      │
+│  5   │ 1 │ 1 │ 5.0       │ 5.2      │ 0.2      │ 0.5       │   ✗      │
+│  6   │ 1 │ 2 │ 6.0       │ 5.8      │ 0.2      │ 0.5       │   ✗      │
+└──────┴───┴───┴───────────┴──────────┴──────────┴───────────┴──────────┘
+                                                  return 0.5 ✓
+```
+
 ---
 
 ## 3. Visual Walkthrough
@@ -391,6 +452,31 @@ Return 0.0
 Convergence test: 0.0 < epsilon (e.g. 0.001) → STOP.
 ```
 
+### Mini-Example — k=2, dims=2 (smallest meaningful case)
+
+```
+newC = [[1.0, 2.0],     C = [[1.5, 2.0],
+        [3.0, 4.0]]          [3.0, 5.0]]
+
+|diff| matrix:
+  ┌──────────┬──────────┬──────────┐
+  │          │  dim 0   │  dim 1   │
+  ├──────────┼──────────┼──────────┤
+  │cluster 0 │  0.5  ★  │  0.0     │
+  │cluster 1 │  0.0     │  1.0  ★★ │
+  └──────────┴──────────┴──────────┘
+
+Iteration table:
+  iter (i,j)   diff   max_val   updated?
+  ────────────────────────────────────────
+   1   (0,0)   0.5    0.5         ✓
+   2   (0,1)   0.0    0.5         ✗
+   3   (1,0)   0.0    0.5         ✗
+   4   (1,1)   1.0    1.0  ★★     ✓ (winner replaced late)
+
+Result: 1.0
+```
+
 ### Example 4 — k=1, dims=1 (edge case)
 
 ```
@@ -514,6 +600,60 @@ def kmeans_converged(new_c, c, epsilon=0.001):
 │ O(1) space                  │ O(k) space for result array    │
 │ Typical in firmware         │ Useful in iterative analytics  │
 └─────────────────────────────┴────────────────────────────────┘
+```
+
+### Edge Case — NaN, Inf, and Numerical Boundary
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ EDGE CASE: empty matrices (k=0 or dims=0)                    │
+│   Outer/inner loop body never executes → return 0.0.         │
+│   Caller sees "converged" → dangerous if interpreted as      │
+│   "no work done"; production code asserts k>=1, dims>=1.     │
+│                                                              │
+│ EDGE CASE: NaN in newC[i][j]                                 │
+│   fabsf(NaN - x) = NaN. Comparison NaN > max_val is FALSE,   │
+│   so NaN is silently ignored. The convergence test passes,   │
+│   masking a numerical-instability bug. Production hardens    │
+│   with isnan() checks before update_centroids.               │
+│                                                              │
+│ EDGE CASE: +Inf or -Inf differences                          │
+│   |Inf - x| = Inf, propagates as max_val=Inf.                │
+│   Inf < ε is FALSE → never converges (intended: signal a     │
+│   blown-up centroid update).                                 │
+│                                                              │
+│ EDGE CASE: subnormal floats near 0                           │
+│   |1e-40 - 0| ≈ 1e-40, well below any reasonable ε; no       │
+│   denormal-flush issue because we only compare, not multiply.│
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Three-Way Approach Comparison
+
+```
+╔═══════════════════════╦═══════════════╦═══════════════╦═══════════════╗
+║                       ║ L∞ (max-abs,  ║ L2  (RMS or   ║ Per-cluster   ║
+║                       ║  this Q)      ║ Euclidean Σ²) ║ L∞ array      ║
+╠═══════════════════════╬═══════════════╬═══════════════╬═══════════════╣
+║ Returns               ║ scalar        ║ scalar        ║ k floats      ║
+║ Time / element        ║ |sub|, cmp    ║ sub, sqr, sum ║ |sub|, cmp    ║
+║ sqrt cost             ║ none          ║ 1 per call    ║ none          ║
+║ Sensitivity to outlier║ HIGH (worst)  ║ averaged      ║ HIGH per row  ║
+║ Branch-free SIMD      ║ ✓ (vmax,vabs) ║ ✓ (vmla,vsqrt)║ ✓             ║
+║ Memory                ║ O(1)          ║ O(1)          ║ O(k)          ║
+║ Typical use           ║ firmware k-mn ║ ML training   ║ debug/diagnos ║
+║ Bound on Euclidean    ║ ε·sqrt(dims)  ║ ε exact       ║ per-row ε     ║
+╚═══════════════════════╩═══════════════╩═══════════════╩═══════════════╝
+```
+
+```
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Streaming a "running max" is the universal reduction│
+│ pattern: identity = 0, op = max, monoidal → trivial │
+│ to parallelise (split rows across SIMD lanes, then  │
+│ reduce-max across lanes).                           │
+└─────────────────────────────────────────────────────┘
 ```
 
 ---

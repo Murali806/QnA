@@ -50,6 +50,153 @@ SAMPLING (stochastic backward):
 
 ## 2. Understanding the Problem from Scratch
 
+### Big-Picture Flow
+
+```
+┌────────────────────────────────────────────────────────────────┐
+│                FORWARD-BACKWARD HMM PIPELINE                   │
+└────────────────────────────────────────────────────────────────┘
+
+  Observations o_0..o_{T-1}, transition A, emissions L
+           │
+           ▼
+  ┌──────────────────────┐                ┌──────────────────────┐
+  │  FORWARD PASS  ──▶   │                │ BACKWARD PASS  ◀──   │
+  │  alpha[s][t] =       │                │ beta[s][t] =         │
+  │   L[s][t] *          │                │   sum_{ss}(          │
+  │   sum_{ss}(          │                │    A[s][ss]*         │
+  │    alpha[ss][t-1]*   │                │    L[ss][t+1]*       │
+  │    A[ss][s])         │                │    beta[ss][t+1])    │
+  │  base: alpha[s][0]=  │                │ base: beta[s][T-1]=1 │
+  │     pi*L[s][0]       │                │                      │
+  │  L-to-R sweep        │                │  R-to-L sweep        │
+  └──────────────────────┘                └──────────────────────┘
+            │                                       │
+            ▼                                       ▼
+            ┌───────────────────────────────────────┐
+            │  POSTERIOR (smoothed)                 │
+            │  gamma[s][t] = alpha[s][t]*beta[s][t] │
+            │              ────────────────────     │
+            │              sum_{ss} same product    │
+            └───────────────────────────────────────┘
+                                │
+                                ▼
+              Per-step posterior P(state_t = s | all obs)
+              Use for: smoothing, Baum-Welch E-step,
+                       confidence reporting, MCMC sampling
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Forward sums over all paths arriving at (s, t);     │
+│ backward sums over all paths leaving (s, t).        │
+│ Their elementwise product gives the marginal        │
+│ probability of being in state s at time t given     │
+│ both past and future evidence.                      │
+└─────────────────────────────────────────────────────┘
+
+### Trellis with Both alpha and beta Overlaid
+
+```
+States ▲                                    alpha sweep ──▶
+       │                                    beta sweep  ◀──
+Walk   ●═════════●═════════●═════════●
+       │  α=0.3  │ α=0.44  │ α=0.77  │ α at each cell
+       │  β=0.41 │ β=0.74  │ β=1.00  │ β at each cell
+       │  γ=0.56 │ γ=0.69  │ γ=0.77  │ γ = α*β (normalized)
+       │\       /│\       /│\       /│
+       │ \     / │ \     / │ \     / │
+       │  \   /  │  \   /  │  \   /  │
+       │   \ /   │   \ /   │   \ /   │
+       │    X    │    X    │    X    │
+       │   / \   │   / \   │   / \   │
+       │  /   \  │  /   \  │  /   \  │
+       │ /     \ │ /     \ │ /     \ │
+Still  ●═════════●═════════●═════════●
+       │  α=0.7  │ α=0.56  │ α=0.23  │
+       │  β=0.14 │ β=0.26  │ β=1.00  │
+       │  γ=0.44 │ γ=0.31  │ γ=0.23  │
+       │
+       └─────────┴─────────┴─────────┴───▶ time
+       t=0       t=1       t=2
+
+LEGEND:
+  alpha (forward)  flows left-to-right, accumulating PAST evidence
+  beta  (backward) flows right-to-left, accumulating FUTURE evidence
+  gamma = alpha * beta / Z     -- per-column normalization Z
+```
+
+### Step-by-Step Trace: Forward Pass (S=2, T=3 example)
+
+```
+t  s      sum_{ss}(p_fwd[ss][t-1]*A[ss][s])    L[s][t]   alpha[s][t]   norm
+─  ─────  ─────────────────────────────────    ───────   ───────────   ─────
+0  Still  (init: pi=0.5)                       0.7       0.350         /1.0
+0  Walk   (init: pi=0.5)                       0.3       0.150
+                                                          sum=0.500    p_fwd
+                                                          /0.5         [0.7,0.3]
+1  Still  0.7*0.9 + 0.3*0.1 = 0.66             0.4       0.264
+1  Walk   0.7*0.1 + 0.3*0.9 = 0.34             0.6       0.204
+                                                          sum=0.468    p_fwd
+                                                          /0.468       [0.564,
+                                                                        0.436]
+2  Still  0.564*0.9 + 0.436*0.1 = 0.5513       0.2       0.1103
+2  Walk   0.564*0.1 + 0.436*0.9 = 0.4487       0.8       0.3590
+                                                          sum=0.4692   p_fwd
+                                                          /0.4692      [0.235,
+                                                                        0.765]
+```
+
+### Step-by-Step Trace: Backward Pass
+
+```
+t  s      sum_{ss}(A[s][ss]*L[ss][t+1]*beta[ss][t+1])     beta[s][t]
+─  ─────  ────────────────────────────────────────────    ──────────
+2  Still  (base)                                          1.000
+2  Walk   (base)                                          1.000
+1  Still  0.9*0.2*1 + 0.1*0.8*1 = 0.18 + 0.08             0.260
+1  Walk   0.1*0.2*1 + 0.9*0.8*1 = 0.02 + 0.72             0.740
+0  Still  0.9*0.4*0.260 + 0.1*0.6*0.740                   0.138
+            = 0.0936 + 0.0444
+0  Walk   0.1*0.4*0.260 + 0.9*0.6*0.740                   0.410
+            = 0.0104 + 0.3996
+```
+
+### Sequence Diagram: Cell Update Order (T=3, S=2)
+
+```
+PHASE 1: Forward sweep (left to right)
+  ┌──────────────────────────────────────┐
+  │ t=0: init alpha[Still], alpha[Walk]  │
+  │      normalize column                │
+  │ t=1: read t=0 alphas + A             │
+  │      compute alpha[s=Still],[s=Walk] │
+  │      normalize column                │
+  │ t=2: read t=1 alphas + A             │
+  │      compute alpha at t=2            │
+  │      normalize column                │
+  └──────────────────────────────────────┘
+
+PHASE 2: Backward sweep (right to left)
+  ┌──────────────────────────────────────┐
+  │ t=2: init beta[Still]=beta[Walk]=1   │
+  │ t=1: read t=2 betas + A + L[:,2]     │
+  │      compute beta[s=Still],[s=Walk]  │
+  │ t=0: read t=1 betas + A + L[:,1]     │
+  │      compute beta at t=0             │
+  └──────────────────────────────────────┘
+
+PHASE 3: Posterior gamma
+  ┌──────────────────────────────────────┐
+  │ for t in 0..T-1:                     │
+  │   gamma[s][t] = alpha*beta           │
+  │   normalize column to sum to 1       │
+  └──────────────────────────────────────┘
+
+Total cells touched: 2 * S * T (forward + backward) + S*T (gamma)
+                   = O(S*T) memory, O(S^2 * T) time.
+```
+
 ### Intuition: Why Do We Need Future Information?
 
 Suppose you are reviewing a day's worth of sensor data. At time t=50, the sensor reading is ambiguous — could be Still or Walking. If you know that at t=51 through t=60 the user was clearly Running (high acceleration), you should revise your estimate at t=50 toward Walking (it is unlikely to go Still → Run with no Walking transition).
@@ -862,6 +1009,119 @@ int main(void) {
 ---
 
 ## 8. Dry Run: Additional Examples
+
+### Mini-Example: Independent 2-State HMM, T=3
+
+```
+Setup chosen so the math is round: equal pi, opposing emission patterns.
+
+S=2 (Still=0, Walk=1), T=3
+A = [[0.5, 0.5], [0.5, 0.5]]   (uniform — no temporal preference)
+L = [[0.9, 0.5, 0.1],          # Still emissions
+     [0.1, 0.5, 0.9]]          # Walk emissions
+pi = [0.5, 0.5]
+
+FORWARD (with normalization):
+  t=0: alpha = pi*L[:,0] = [0.45, 0.05]  -> norm /0.50 -> [0.9, 0.1]
+  t=1: alpha[Still] = 0.5 * (0.9*0.5 + 0.1*0.5) = 0.5 * 0.5 = 0.25
+       alpha[Walk]  = 0.5 * (0.9*0.5 + 0.1*0.5) = 0.5 * 0.5 = 0.25
+       norm /0.50 -> p_fwd = [0.5, 0.5]    (uniform A erases past)
+  t=2: alpha[Still] = 0.1 * (0.5*0.5 + 0.5*0.5) = 0.1 * 0.5 = 0.05
+       alpha[Walk]  = 0.9 * (0.5*0.5 + 0.5*0.5) = 0.9 * 0.5 = 0.45
+       norm /0.50 -> p_fwd = [0.1, 0.9]
+
+BACKWARD (unnormalized):
+  t=2: beta = [1, 1]
+  t=1: beta[Still] = 0.5*0.1*1 + 0.5*0.9*1 = 0.05 + 0.45 = 0.50
+       beta[Walk]  = 0.5*0.1*1 + 0.5*0.9*1 = 0.50 (same — uniform A)
+  t=0: beta[Still] = 0.5*0.5*0.50 + 0.5*0.5*0.50 = 0.25
+       beta[Walk]  = 0.5*0.5*0.50 + 0.5*0.5*0.50 = 0.25
+
+POSTERIOR (gamma = alpha * beta, then normalize columns):
+  t=0:  [0.9*0.25, 0.1*0.25] = [0.225, 0.025] -> [0.9, 0.1]
+  t=1:  [0.5*0.5,  0.5*0.5 ] = [0.25, 0.25 ]  -> [0.5, 0.5]
+  t=2:  [0.1*1.0,  0.9*1.0 ] = [0.1, 0.9]     -> [0.1, 0.9]
+
+INTERPRETATION:
+  Because A is uniform, gamma simply mirrors the emission pattern.
+  The smoothed posterior at t=1 is genuinely 50/50 -- ambiguous.
+```
+
+### Edge Case: Numerical Underflow at Long Sequences
+
+```
+PROBLEM: products of probabilities collapse to 0 in float32.
+
+Consider T=300 with most emissions ~ 0.1:
+  alpha[s][t] ~ 0.5 * 0.1^t
+  At t=40:  0.1^40 = 1e-40   <-- below float32 min (1.18e-38)
+  All alpha values become exactly 0.0
+  Gamma denominator (sum of alpha*beta) = 0/0 = NaN -> CORRUPTION
+
+RESCUE STRATEGY 1: Per-column rescaling (used in production)
+  After computing alpha[:,t], divide by sum so column sums to 1:
+     scale[t] = sum(alpha[:,t])
+     alpha[:,t] /= scale[t]
+     log_likelihood += log(scale[t])    # accumulate log-likelihood
+  Then beta is rescaled by the SAME scale[t] in lockstep.
+  Gamma is invariant to per-column scaling -> identical answer.
+
+RESCUE STRATEGY 2: Pure log-domain (more careful)
+  Work entirely with log alpha and log beta.
+  Forward sum becomes: log alpha[s][t] = log L[s][t]
+                                       + logsumexp_{ss}(
+                                           log alpha[ss][t-1]
+                                         + log A[ss][s])
+  logsumexp(x) = max(x) + log(sum(exp(x - max(x))))
+  More expensive (one log+exp per node), but numerically pristine.
+
+PRODUCTION FIRMWARE choice:
+  Per-column rescaling is faster (no log/exp on hot path) and
+  loses no precision because the ratio gamma[s][t] / sum is what
+  matters, and ratios are scale-invariant.
+
+EXAMPLE OF UNDERFLOW PROTECTION:
+  T=300, S=4, raw probs underflow at t~80.
+  Rescaled: alpha sums to 1.0 every step; log_likelihood accumulates
+  to -650 (perfectly representable as float32).
+  Net answer: identical gamma, no NaN.
+```
+
+┌─────────────────────────────────────────────────────┐
+│ KEY INSIGHT                                         │
+│ Per-step rescaling is mathematically equivalent to  │
+│ working in the log domain for posterior computation │
+│ but is dramatically faster on hardware without log  │
+│ accelerators -- the log_likelihood is recovered as  │
+│ the sum of log(scale[t]) across all timesteps.      │
+└─────────────────────────────────────────────────────┘
+
+### Comparison Table: Forward-Backward vs Forward-Only
+
+```
+┌────────────────────┬─────────────────────┬─────────────────────┐
+│ ASPECT             │ FORWARD-ONLY        │ FORWARD-BACKWARD    │
+│                    │ (filtering)         │ (smoothing)         │
+├────────────────────┼─────────────────────┼─────────────────────┤
+│ Output             │ P(s_t | obs_0..t)   │ P(s_t | obs_0..T-1) │
+│ Uses future info?  │ NO                  │ YES                 │
+│ When applicable    │ Real-time, online   │ Post-hoc, offline   │
+│ Latency            │ 0 (causal)          │ Full sequence wait  │
+│ Memory             │ O(S) streaming      │ O(S * T) full       │
+│                    │ O(S * T) if log     │                     │
+│ Time               │ O(S^2 * T)          │ O(S^2 * T)          │
+│                    │ (one pass)          │ (two passes)        │
+│ Accuracy           │ Lower (no future    │ Higher (smooths     │
+│                    │ context)            │ ambiguous regions)  │
+│ Use cases          │ Live activity       │ Post-hoc replay,    │
+│                    │ classification,     │ Baum-Welch (EM),    │
+│                    │ Kalman filtering,   │ confidence reports, │
+│                    │ streaming inference │ MCMC sampling base  │
+│ Typical mistake    │ Reports spurious    │ N/A (smoothed)      │
+│                    │ transitions at      │                     │
+│                    │ ambiguous moments   │                     │
+└────────────────────┴─────────────────────┴─────────────────────┘
+```
 
 ### Example 2: Abrupt State Change
 
